@@ -349,6 +349,12 @@ func (p *AggregateParser) Aggregate(req *pb.AggregateRequest) (*aggregation.Para
 		return nil, fmt.Errorf("unrecognized search: %T", req.GetSearch())
 	}
 
+	hnswParams, err := parseHNSWSearch(req.GetHnsw())
+	if err != nil {
+		return nil, err
+	}
+	params.HNSW = hnswParams
+
 	return params, nil
 }
 
@@ -417,12 +423,11 @@ func parseAggregations(in *pb.AggregateRequest_Aggregation) []aggregation.Aggreg
 			aggregators = append(aggregators, aggregation.TypeAggregator)
 		}
 		if a.Text.TopOccurences {
+			var limit *int
 			if a.Text.TopOccurencesLimit != nil {
-				limit := int(*a.Text.TopOccurencesLimit)
-				aggregators = append(aggregators, aggregation.NewTopOccurrencesAggregator(&limit))
-			} else {
-				aggregators = append(aggregators, aggregation.TotalTrueAggregator)
+				limit = new(int(*a.Text.TopOccurencesLimit))
 			}
+			aggregators = append(aggregators, aggregation.NewTopOccurrencesAggregator(limit))
 		}
 		return aggregators
 	case *pb.AggregateRequest_Aggregation_Boolean_:
