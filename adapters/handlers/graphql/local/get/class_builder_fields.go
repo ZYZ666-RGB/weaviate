@@ -388,7 +388,7 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 		sort = filters.ExtractSortFromArgs(sortArg.([]interface{}))
 	}
 
-	filters, err := common_filters.ExtractFilters(p.Args, p.Info.FieldName)
+	filters, err := common_filters.ExtractFilters(p.Args, className)
 	if err != nil {
 		return nil, fmt.Errorf("could not extract filters: %w", err)
 	}
@@ -505,8 +505,9 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 		result, err := resolver.GetClass(p.Context, principal, params)
 		if err != nil {
 			if errors.Is(err, queryadmission.ErrOverloaded) {
-				// GraphQL has no typed status code; mirror the global rate
-				// limiter's 429 message so clients can detect overload.
+				// GraphQL answers HTTP 200. ErrRateLimit carries status 429,
+				// which the response builder copies onto errors[].code. The
+				// message still names 429 so clients that match the text keep working.
 				err = enterrors.NewErrRateLimit()
 			}
 			return result, enterrors.NewErrGraphQLUser(err, "Get", params.ClassName)

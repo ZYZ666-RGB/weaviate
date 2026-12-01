@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	aggregateops "github.com/weaviate/weaviate/adapters/handlers/rest/operations/aggregate"
 	restsearch "github.com/weaviate/weaviate/adapters/handlers/rest/search"
 	"github.com/weaviate/weaviate/cluster/proto/api"
 	clusterSchema "github.com/weaviate/weaviate/cluster/schema"
@@ -38,6 +39,22 @@ import (
 	"github.com/weaviate/weaviate/usecases/schema/namespacing"
 	"github.com/weaviate/weaviate/usecases/sharding"
 )
+
+func TestSearchErrPayloadCodeMatchesHTTPStatus(t *testing.T) {
+	for _, status := range []int{
+		http.StatusBadRequest,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusUnprocessableEntity,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+	} {
+		payload := searchErrPayload(&restsearch.APIError{Status: status, Err: fmt.Errorf("boom")})
+		require.Len(t, payload.Error, 1)
+		assert.Equal(t, int64(status), payload.Error[0].Code)
+		assert.Equal(t, "boom", payload.Error[0].Message)
+	}
+}
 
 func TestSearchErrPayloadDocsLink(t *testing.T) {
 	tests := []struct {
@@ -71,6 +88,7 @@ func TestSearchErrPayloadDocsLink(t *testing.T) {
 			payload := searchErrPayload(apiErr)
 			require.Len(t, payload.Error, 1)
 			assert.Equal(t, tt.want, payload.Error[0].Message)
+			assert.Equal(t, int64(http.StatusInternalServerError), payload.Error[0].Code)
 		})
 	}
 }
@@ -93,7 +111,7 @@ func searchableSchema(t *testing.T, name string) clusterSchema.SchemaReader {
 	parser.On("ParseClass", mock.Anything).Return(nil)
 	logger := logrus.New()
 	logger.SetOutput(io.Discard)
-	sm := clusterSchema.NewSchemaManager("node1", nil, parser, prometheus.NewPedanticRegistry(), logger)
+	sm := clusterSchema.NewSchemaManager("node1", nil, parser, nil, prometheus.NewPedanticRegistry(), logger)
 
 	class := &models.Class{
 		Class:      name,
@@ -161,4 +179,13 @@ func TestSearchErrPayloadDocsLinkThroughHandler(t *testing.T) {
 			assertBody(aggregateErr)
 		})
 	}
+}
+
+func TestAggregateErrResponderTooManyRequests(t *testing.T) {
+	resp := aggregateErrResponder(&restsearch.APIError{Status: http.StatusTooManyRequests, Err: enterrors.NewErrRateLimit()})
+	require.IsType(t, &aggregateops.AggregateTooManyRequests{}, resp)
+	code, body := statusOf(t, resp)
+	require.Equal(t, http.StatusTooManyRequests, code)
+	require.Len(t, body.Error, 1)
+	require.Contains(t, body.Error[0].Message, "429 Too many requests")
 }
