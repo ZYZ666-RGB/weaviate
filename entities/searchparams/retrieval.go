@@ -15,10 +15,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/weaviate/weaviate/entities/search"
-
+	"github.com/weaviate/weaviate/entities/inverted"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
+	"github.com/weaviate/weaviate/entities/search"
+	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 )
 
 type SelectionMMR struct {
@@ -28,6 +29,110 @@ type SelectionMMR struct {
 
 type Selection struct {
 	MMR *SelectionMMR `json:"mmr,omitempty"`
+}
+
+// Filter strategy names accepted per request, aliased from the hnsw config.
+const (
+	FilterStrategySweeping = hnsw.FilterStrategySweeping
+	FilterStrategyAcorn    = hnsw.FilterStrategyAcorn
+	FilterStrategyPathseer = hnsw.FilterStrategyPathseer
+)
+
+// VectorIndexParams overrides vector index search settings for one request; zero fields mean the collection default.
+// It travels between nodes as JSON, so a new field's zero value must mean "default".
+type VectorIndexParams struct {
+	EF             int                          `json:"ef,omitempty"`
+	SearchProbe    int                          `json:"searchProbe,omitempty"`
+	FilterStrategy string                       `json:"filterStrategy,omitempty"`
+	PerTarget      map[string]VectorIndexParams `json:"perTarget,omitempty"`
+}
+
+// EFOrZero is nil-safe.
+func (p *VectorIndexParams) EFOrZero() int {
+	if p == nil {
+		return 0
+	}
+	return p.EF
+}
+
+// SearchProbeOrZero is nil-safe.
+func (p *VectorIndexParams) SearchProbeOrZero() int {
+	if p == nil {
+		return 0
+	}
+	return p.SearchProbe
+}
+
+// FilterStrategyOrEmpty is nil-safe.
+func (p *VectorIndexParams) FilterStrategyOrEmpty() string {
+	if p == nil {
+		return ""
+	}
+	return p.FilterStrategy
+}
+
+// IsZero reports whether p sets nothing, per-target entries included.
+func (p *VectorIndexParams) IsZero() bool {
+	return p == nil || (p.EF == 0 && p.SearchProbe == 0 && p.FilterStrategy == "" && len(p.PerTarget) == 0)
+}
+
+// FieldNames spells VectorIndexParams' fields the way a wire format does.
+type FieldNames struct {
+	EF, SearchProbe, FilterStrategy string
+}
+
+var (
+	JSONFieldNames  = FieldNames{EF: "ef", SearchProbe: "searchProbe", FilterStrategy: "filterStrategy"}
+	ProtoFieldNames = FieldNames{EF: "ef", SearchProbe: "search_probe", FilterStrategy: "filter_strategy"}
+)
+
+// Validate checks one entry (not PerTarget) against the caps and known strategies. A cap <= 0 means no cap; a nil p is valid.
+func (p *VectorIndexParams) Validate(maxEF, maxProbe int, names FieldNames) error {
+	if p == nil {
+		return nil
+	}
+	switch {
+	case p.EF < 0:
+		return fmt.Errorf("%s must be >= 0, got %d", names.EF, p.EF)
+	case maxEF > 0 && p.EF > maxEF:
+		return fmt.Errorf("%s %d exceeds HNSW_MAX_SEARCH_EF (%d)", names.EF, p.EF, maxEF)
+	case p.SearchProbe < 0:
+		return fmt.Errorf("%s must be >= 0, got %d", names.SearchProbe, p.SearchProbe)
+	case maxProbe > 0 && p.SearchProbe > maxProbe:
+		return fmt.Errorf("%s %d exceeds HFRESH_MAX_SEARCH_PROBE (%d)", names.SearchProbe, p.SearchProbe, maxProbe)
+	}
+	switch p.FilterStrategy {
+	case "", FilterStrategySweeping, FilterStrategyAcorn, FilterStrategyPathseer:
+		return nil
+	default:
+		return fmt.Errorf("%s must be one of sweeping, acorn, pathseer, got %q", names.FilterStrategy, p.FilterStrategy)
+	}
+}
+
+// ForTarget merges the entry for name over the request-wide values; a per-target zero never unsets a request-wide value.
+// The result has no PerTarget.
+func (p *VectorIndexParams) ForTarget(name string) *VectorIndexParams {
+	if p == nil {
+		return nil
+	}
+	entry, ok := p.PerTarget[name]
+	if !ok {
+		if len(p.PerTarget) == 0 {
+			return p
+		}
+		return &VectorIndexParams{EF: p.EF, SearchProbe: p.SearchProbe, FilterStrategy: p.FilterStrategy}
+	}
+	merged := VectorIndexParams{EF: p.EF, SearchProbe: p.SearchProbe, FilterStrategy: p.FilterStrategy}
+	if entry.EF > 0 {
+		merged.EF = entry.EF
+	}
+	if entry.SearchProbe > 0 {
+		merged.SearchProbe = entry.SearchProbe
+	}
+	if entry.FilterStrategy != "" {
+		merged.FilterStrategy = entry.FilterStrategy
+	}
+	return &merged
 }
 
 type NearVector struct {
@@ -77,6 +182,55 @@ func PropertyHasSearchableIndex(class *models.Class, tentativePropertyName strin
 	return HasSearchableIndex(p)
 }
 
+// ExpandKeywordProperties resolves the property list of a BM25 search that did
+// not name any. Searchable text properties are returned in schema order.
+//
+// A text or text[] property with indexSearchable disabled is not dropped.
+// Dropping it makes the search look empty when the query only occurs there,
+// and a hybrid search then returns vector hits with no keyword contribution
+// (https://github.com/weaviate/weaviate/issues/5888). The caller names the
+// properties it wants when some text properties are intentionally left out of
+// keyword search.
+func ExpandKeywordProperties(class *models.Class) ([]string, error) {
+	if class == nil {
+		return nil, fmt.Errorf("class not found in schema")
+	}
+
+	var searchable []string
+	var disabled []string
+	for _, prop := range class.Properties {
+		if prop == nil {
+			continue
+		}
+		if disabledSearchableText(prop) {
+			disabled = append(disabled, prop.Name)
+			continue
+		}
+		if HasSearchableIndex(prop) {
+			searchable = append(searchable, prop.Name)
+		}
+	}
+	if len(disabled) > 0 {
+		if len(searchable) == 0 {
+			return nil, inverted.NewNoSearchablePropertiesError(class.Class, disabled)
+		}
+		return nil, inverted.NewSkippedSearchableIndexError(disabled)
+	}
+	if len(searchable) == 0 {
+		return nil, inverted.NewNoSearchablePropertiesError(class.Class, nil)
+	}
+	return searchable, nil
+}
+
+func disabledSearchableText(prop *models.Property) bool {
+	switch dt, _ := schema.AsPrimitive(prop.DataType); dt {
+	case schema.DataTypeText, schema.DataTypeTextArray:
+		return prop.IndexSearchable != nil && !*prop.IndexSearchable
+	default:
+		return false
+	}
+}
+
 // GetPropertyByName returns the class by its name
 func GetPropertyByName(c *models.Class, propName string) (*models.Property, error) {
 	// a nested property is addressed by its first dot-notation segment
@@ -87,20 +241,6 @@ func GetPropertyByName(c *models.Class, propName string) (*models.Property, erro
 		}
 	}
 	return nil, fmt.Errorf("property %v not found %v", propName, c.Class)
-}
-
-func (k *KeywordRanking) ChooseSearchableProperties(class *models.Class) {
-	var validProperties []string
-	for _, prop := range k.Properties {
-		property, err := GetPropertyByName(class, prop)
-		if err != nil {
-			continue
-		}
-		if HasSearchableIndex(property) {
-			validProperties = append(validProperties, prop)
-		}
-	}
-	k.Properties = validProperties
 }
 
 type WeightedSearchResult struct {
