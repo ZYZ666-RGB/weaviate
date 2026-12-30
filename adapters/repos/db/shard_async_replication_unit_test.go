@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	routertypes "github.com/weaviate/weaviate/cluster/router/types"
-	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/usecases/monitoring"
@@ -42,22 +41,12 @@ import (
 // from returning (false, true, nil) — incorrectly counting every propagated
 // live object as "unresolved" — to the correct (false, false, nil).
 func TestResolveObjectConflict(t *testing.T) {
-	const (
-		targetNode = "node-B"
-		objID      = "00000000-0000-0000-0000-000000000001"
-	)
-
-	makeOverridesNoDeletion := func() additional.AsyncReplicationTargetNodeOverrides {
-		return additional.AsyncReplicationTargetNodeOverrides{
-			{TargetNode: targetNode, NoDeletionResolution: true},
-		}
-	}
+	const objID = "00000000-0000-0000-0000-000000000001"
 
 	tests := []struct {
 		name             string
 		r                routertypes.RepairResponse
 		deletionStrategy string
-		targetOverrides  additional.AsyncReplicationTargetNodeOverrides
 		localUpdateTime  int64
 		wantDeleted      bool
 		wantNotResolved  bool
@@ -77,15 +66,6 @@ func TestResolveObjectConflict(t *testing.T) {
 			name:             "deleted remote + NoAutomatedResolution strategy",
 			r:                routertypes.RepairResponse{ID: objID, Deleted: true},
 			deletionStrategy: models.ReplicationConfigDeletionStrategyNoAutomatedResolution,
-			wantDeleted:      false,
-			wantNotResolved:  true,
-		},
-		{
-			name:             "deleted remote + target-node override forces NoAutomatedResolution",
-			r:                routertypes.RepairResponse{ID: objID, Deleted: true, UpdateTime: 200},
-			deletionStrategy: models.ReplicationConfigDeletionStrategyDeleteOnConflict,
-			targetOverrides:  makeOverridesNoDeletion(),
-			localUpdateTime:  100,
 			wantDeleted:      false,
 			wantNotResolved:  true,
 		},
@@ -117,8 +97,6 @@ func TestResolveObjectConflict(t *testing.T) {
 				context.Background(),
 				tc.r,
 				tc.deletionStrategy,
-				targetNode,
-				tc.targetOverrides,
 				localTimes,
 			)
 			require.NoError(t, err)
@@ -352,5 +330,24 @@ func TestHashBeatRejectsUnreadyHashtree(t *testing.T) {
 			}
 			require.Equal(t, failuresBefore, testutil.ToFloat64(m.asyncReplicationIterationFailureCount))
 		})
+	}
+}
+
+// minAsyncReplicationConfig returns a valid AsyncReplicationConfig suitable
+// for unit tests that enable async replication.  All ticker durations are
+// non-zero (time.NewTicker panics on zero) but large enough that background
+// goroutines don't fire during the test lifetime.
+func minAsyncReplicationConfig() AsyncReplicationConfig {
+	return AsyncReplicationConfig{
+		hashtreeHeight:            1,
+		frequency:                 10 * time.Minute,
+		frequencyWhilePropagating: 10 * time.Minute,
+		diffBatchSize:             100,
+		propagationLimit:          100,
+		propagationConcurrency:    1,
+		propagationBatchSize:      10,
+		diffPerNodeTimeout:        5 * time.Second,
+		prePropagationTimeout:     5 * time.Second,
+		propagationTimeout:        5 * time.Second,
 	}
 }

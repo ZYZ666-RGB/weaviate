@@ -13,6 +13,8 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,9 +31,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/shardmeta"
 	"github.com/weaviate/weaviate/cluster/schema/local"
 	"github.com/weaviate/weaviate/entities/backup"
+	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	esync "github.com/weaviate/weaviate/entities/sync"
@@ -108,6 +112,39 @@ func TestListInactiveLSMFiles(t *testing.T) {
 			expected: []string{
 				"mybucket/segment.db",
 			},
+		},
+		{
+			// a crash between a compaction marking its left segment and renaming
+			// the merged one leaves the .tmp as the only copy of the left's data;
+			// the next load deletes the .deleteme and adopts the .tmp
+			name: "an interrupted compaction's merged segment is kept",
+			setup: func(t *testing.T, lsmDir string) {
+				bucketDir := filepath.Join(lsmDir, "objects")
+				require.NoError(t, os.MkdirAll(bucketDir, 0o755))
+				for _, name := range []string{
+					"segment-1.db.7.deleteme", "segment-2.db", "segment-1_2.db.tmp",
+					"segment-3.l1.s0.db.tmp", "segment-1_2.l1.s0.metadata.tmp", "segment-2.bloom.tmp",
+				} {
+					require.NoError(t, os.WriteFile(filepath.Join(bucketDir, name), []byte("d"), 0o644))
+				}
+			},
+			expected: []string{
+				"objects/segment-1_2.db.tmp",
+				"objects/segment-2.db",
+			},
+		},
+		{
+			// a compaction that never switched left its merged segment next to
+			// the left one; the right one was merged away since
+			name: "a merged segment next to its left segment is skipped",
+			setup: func(t *testing.T, lsmDir string) {
+				bucketDir := filepath.Join(lsmDir, "objects")
+				require.NoError(t, os.MkdirAll(bucketDir, 0o755))
+				for _, name := range []string{"segment-1.db", "segment-3.db", "segment-1_2.db.tmp"} {
+					require.NoError(t, os.WriteFile(filepath.Join(bucketDir, name), []byte("d"), 0o644))
+				}
+			},
+			expected: []string{"objects/segment-1.db", "objects/segment-3.db"},
 		},
 		{
 			name: "scratch directories inside buckets are skipped",
@@ -505,6 +542,9 @@ func TestBackupInactiveShardCopyVsHardlink(t *testing.T) {
 	bucketDir := filepath.Join(shardDir, "lsm", "objects")
 	require.NoError(t, os.MkdirAll(bucketDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "segment-0001.db"), []byte("seg-data"), 0o644))
+	// Merged segment of an interrupted compaction (immutable), its left segment marked.
+	require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "segment-0002_0003.db.tmp"), []byte("merged"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "segment-0002.db.7.deleteme"), []byte("left"), 0o644))
 	walContent := []byte("original-wal-data")
 	require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "segment-123.wal"), walContent, 0o644))
 
@@ -530,43 +570,58 @@ func TestBackupInactiveShardCopyVsHardlink(t *testing.T) {
 		db:        stubDBWithNoLiveReindex(),
 	}
 
+	shardStaging := backup.NewShardStaging(stagingRoot, shardName, 255)
 	var sd backup.ShardDescriptor
-	err := idx.backupInactiveShardWithHardlinks(shardName, &sd, nil, stagingRoot, newReindexGate(idx.db, reindexGateMaxAge))
+	err := idx.backupInactiveShardWithHardlinks(shardName, &sd, nil, shardStaging, newReindexGate(idx.db, reindexGateMaxAge))
 	require.NoError(t, err)
 
-	// Helper to get inode number.
+	entries, err := os.ReadDir(shardStaging.Dir)
+	require.NoError(t, err)
+	require.Len(t, entries, len(sd.Files))
+	for _, e := range entries {
+		assert.False(t, e.IsDir(), "the shard's staging dir must hold no subdirectory, found %s", e.Name())
+	}
+	for _, relPath := range sd.Files {
+		assert.FileExists(t, backup.StagedFilePath(shardStaging, relPath))
+	}
+
 	getIno := func(path string) uint64 {
 		t.Helper()
 		info, err := os.Stat(path)
 		require.NoError(t, err)
 		return info.Sys().(*syscall.Stat_t).Ino
 	}
+	// staged maps a file of the live shard to the path its staged copy or link sits at.
+	staged := func(src string) string {
+		t.Helper()
+		relPath, err := filepath.Rel(rootDir, src)
+		require.NoError(t, err)
+		return backup.StagedFilePath(shardStaging, relPath)
+	}
 
 	// Mutable files: different inodes (copied).
 	walSrc := filepath.Join(bucketDir, "segment-123.wal")
-	walDst := filepath.Join(stagingRoot, indexID, shardName, "lsm", "objects", "segment-123.wal")
+	walDst := staged(walSrc)
 	assert.NotEqual(t, getIno(walSrc), getIno(walDst), "WAL should be copied, not hard-linked")
 
 	metaSrc := filepath.Join(shardDir, "meta.db")
-	metaDst := filepath.Join(stagingRoot, indexID, shardName, "meta.db")
-	assert.NotEqual(t, getIno(metaSrc), getIno(metaDst), "meta.db should be copied, not hard-linked")
+	assert.NotEqual(t, getIno(metaSrc), getIno(staged(metaSrc)), "meta.db should be copied, not hard-linked")
 
 	clSrc := filepath.Join(clDir, "1709203456")
-	clDst := filepath.Join(stagingRoot, indexID, shardName, "main.hnsw.commitlog.d", "1709203456")
-	assert.NotEqual(t, getIno(clSrc), getIno(clDst), "non-condensed commitlog should be copied, not hard-linked")
+	assert.NotEqual(t, getIno(clSrc), getIno(staged(clSrc)), "non-condensed commitlog should be copied, not hard-linked")
 
 	stateDBSrc := filepath.Join(shardDir, shardmeta.FileName)
-	stateDBDst := filepath.Join(stagingRoot, indexID, shardName, shardmeta.FileName)
-	assert.NotEqual(t, getIno(stateDBSrc), getIno(stateDBDst), "index.db should be copied, not hard-linked")
+	assert.NotEqual(t, getIno(stateDBSrc), getIno(staged(stateDBSrc)), "index.db should be copied, not hard-linked")
 
 	// Immutable files: same inodes (hard-linked).
 	segSrc := filepath.Join(bucketDir, "segment-0001.db")
-	segDst := filepath.Join(stagingRoot, indexID, shardName, "lsm", "objects", "segment-0001.db")
-	assert.Equal(t, getIno(segSrc), getIno(segDst), "segment should be hard-linked, not copied")
+	assert.Equal(t, getIno(segSrc), getIno(staged(segSrc)), "segment should be hard-linked, not copied")
+
+	mergedSrc := filepath.Join(bucketDir, "segment-0002_0003.db.tmp")
+	assert.Equal(t, getIno(mergedSrc), getIno(staged(mergedSrc)), "merged segment should be hard-linked, not copied")
 
 	condensedSrc := filepath.Join(clDir, "1709203400.condensed")
-	condensedDst := filepath.Join(stagingRoot, indexID, shardName, "main.hnsw.commitlog.d", "1709203400.condensed")
-	assert.Equal(t, getIno(condensedSrc), getIno(condensedDst), "condensed commitlog should be hard-linked, not copied")
+	assert.Equal(t, getIno(condensedSrc), getIno(staged(condensedSrc)), "condensed commitlog should be hard-linked, not copied")
 
 	// Modify source WAL after backup — staging copy should be unaffected.
 	require.NoError(t, os.WriteFile(walSrc, []byte("modified-wal-data"), 0o644))
@@ -575,138 +630,154 @@ func TestBackupInactiveShardCopyVsHardlink(t *testing.T) {
 	assert.Equal(t, walContent, stagedWAL, "staged WAL copy should not reflect post-backup source modifications")
 }
 
-func TestBackupProtectedShardsBlockActivation(t *testing.T) {
-	logger, _ := tlog.NewNullLogger()
-	rootDir := t.TempDir()
+// A crash between a compaction marking its left segment for deletion and
+// renaming the merged one leaves the merged .tmp as the only copy of the
+// left's objects. A copy of an inactive shard made from the listed files must
+// keep them, as the shard itself does on its next load.
+func TestBackupInactiveShardKeepsAnInterruptedCompaction(t *testing.T) {
 	ctx := context.Background()
-	className := "MyClass"
-
-	newTestIndex := func() *Index {
-		return &Index{
-			Config: IndexConfig{NodeName: "node1", RootPath: rootDir, ClassName: schema.ClassName(className)},
-			getSchema: &fakeSchemaGetter{
-				schema: schema.Schema{
-					Objects: &models.Schema{
-						Classes: []*models.Class{{Class: className}},
-					},
-				},
-			},
-			logger:           logger,
-			backupLock:       esync.NewKeyRWLocker(),
-			shardCreateLocks: esync.NewKeyRWLocker(),
-			closingCtx:       context.Background(),
-			db:               stubDBWithNoLiveReindex(),
+	logger, _ := tlog.NewNullLogger()
+	openBucket := func(dir string) *lsmkv.Bucket {
+		b, err := lsmkv.NewBucketCreator().NewBucket(ctx, dir, "", logger, nil,
+			cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
+			lsmkv.WithStrategy(lsmkv.StrategyReplace))
+		require.NoError(t, err)
+		return b
+	}
+	put := func(b *lsmkv.Bucket, prefix string) {
+		for i := range 10 {
+			require.NoError(t, b.Put([]byte(fmt.Sprintf("%s-%d", prefix, i)), []byte(prefix)))
 		}
 	}
-
-	t.Run("initLocalShardWithForcedLoading blocked by protection", func(t *testing.T) {
-		idx := newTestIndex()
-		shardName := "tenant1"
-
-		idx.backupProtectedShards.Store(shardName, struct{}{})
-
-		class := &models.Class{Class: className}
-		err := idx.initLocalShardWithForcedLoading(ctx, class, shardName, true, false, callerUserRequest)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "protected for backup")
-	})
-
-	t.Run("getOptInitLocalShard blocked by protection", func(t *testing.T) {
-		idx := newTestIndex()
-		shardName := "tenant2"
-
-		idx.backupProtectedShards.Store(shardName, struct{}{})
-
-		_, release, err := idx.getOptInitLocalShard(ctx, shardName, true, callerUserRequest)
-		defer release()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "protected for backup")
-	})
-
-	t.Run("getOptInitLocalShard skips check when ensureInit is false", func(t *testing.T) {
-		idx := newTestIndex()
-		shardName := "tenant3"
-
-		idx.backupProtectedShards.Store(shardName, struct{}{})
-
-		// With ensureInit=false, the function returns nil shard without error
-		// (the protection check is never reached).
-		shard, release, err := idx.getOptInitLocalShard(ctx, shardName, false, callerUserRequest)
-		defer release()
+	segments := func(dir string) []string {
+		names, err := filepath.Glob(filepath.Join(dir, "segment-*.db"))
 		require.NoError(t, err)
-		assert.Nil(t, shard)
-	})
+		sort.Strings(names)
+		return names
+	}
 
-	t.Run("ReleaseBackup clears protections and releases locks", func(t *testing.T) {
-		idx := newTestIndex()
-		shards := []string{"shardA", "shardB", "shardC"}
+	rootDir := t.TempDir()
+	lsmDir := filepath.Join(rootDir, "lsm")
+	bucketDir := filepath.Join(lsmDir, "objects")
+	b := openBucket(bucketDir)
+	for _, prefix := range []string{"left", "right"} {
+		put(b, prefix)
+		require.NoError(t, b.FlushAndSwitch())
+	}
+	require.NoError(t, b.Shutdown(ctx))
+	both := segments(bucketDir)
+	require.Len(t, both, 2)
+	left, right := segmentIDOf(both[0]), segmentIDOf(both[1])
 
-		// Simulate what backupShardWithoutHardlinks does: hold lock + set flag.
-		for _, name := range shards {
-			idx.backupLock.Lock(name)
-			idx.backupProtectedShards.Store(name, struct{}{})
-		}
-		// Set backup state so ReleaseBackup has something to reset.
-		idx.lastBackup.Store(&BackupState{BackupID: "test-backup", InProgress: true})
+	// the merged segment, written as a compaction would before its switch
+	mergedDir := t.TempDir()
+	merged := openBucket(mergedDir)
+	put(merged, "left")
+	put(merged, "right")
+	require.NoError(t, merged.FlushAndSwitch())
+	require.NoError(t, merged.Shutdown(ctx))
+	mergedSegment := segments(mergedDir)
+	require.Len(t, mergedSegment, 1)
+	content, err := os.ReadFile(mergedSegment[0])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(bucketDir, "segment-"+left+"_"+right+".db.tmp"), content, 0o644))
 
-		err := idx.ReleaseBackup(ctx, "test-backup")
+	// the crash: the left segment and its sidecars are marked, the rest is not
+	leftFiles, err := filepath.Glob(filepath.Join(bucketDir, "segment-"+left+".*"))
+	require.NoError(t, err)
+	for _, file := range leftFiles {
+		require.NoError(t, os.Rename(file, file+".1"+lsmkv.DeleteMarkerSuffix))
+	}
+
+	files, err := listInactiveLSMFiles(lsmDir, rootDir)
+	require.NoError(t, err)
+	restoreDir := t.TempDir()
+	for _, file := range files {
+		content, err := os.ReadFile(filepath.Join(rootDir, file))
 		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(restoreDir, file)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(restoreDir, file), content, 0o644))
+	}
 
-		// Verify all protection flags are cleared.
-		for _, name := range shards {
-			_, protected := idx.backupProtectedShards.Load(name)
-			assert.False(t, protected, "shard %s should no longer be protected", name)
+	restored := openBucket(filepath.Join(restoreDir, "lsm", "objects"))
+	defer restored.Shutdown(ctx)
+	for _, prefix := range []string{"left", "right"} {
+		for i := range 10 {
+			value, err := restored.Get([]byte(fmt.Sprintf("%s-%d", prefix, i)))
+			require.NoError(t, err)
+			require.Equal(t, []byte(prefix), value, "%s-%d", prefix, i)
 		}
-
-		// Verify all backupLock.Locks were released by confirming RLock succeeds.
-		for _, name := range shards {
-			done := make(chan struct{})
-			go func() {
-				idx.backupLock.RLock(name)
-				idx.backupLock.RUnlock(name)
-				close(done)
-			}()
-			select {
-			case <-done:
-				// Lock was released.
-			case <-time.After(time.Second):
-				t.Fatalf("RLock on %s should succeed after ReleaseBackup", name)
-			}
-		}
-
-		// The protection flag is cleared and the lock is released. Combined with the
-		// subtests above (which prove the flag blocks activation), this proves that
-		// activation is no longer blocked after ReleaseBackup.
-	})
+	}
 }
 
-func TestBackupFrozenShardOmitted(t *testing.T) {
-	rootDir := t.TempDir()
-	shardName := "frozen_tenant"
-	// Do NOT create shard directory — simulates a FROZEN tenant with no local files.
+// segmentIDOf is the id in the name of the segment at path.
+func segmentIDOf(path string) string {
+	id, _, _ := strings.Cut(strings.TrimPrefix(filepath.Base(path), "segment-"), ".")
+	return id
+}
 
+func TestBackupInactiveShardWithNoLocalData(t *testing.T) {
+	tests := []struct {
+		name         string
+		makeShardDir bool
+	}{
+		// A FROZEN or OFFLOADED tenant has no shard dir.
+		{name: "missing shard dir"},
+		// ensureShardDir leaves an empty one for a tenant that was never written.
+		{name: "empty shard dir", makeShardDir: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			const shardName = "tenant1"
+			stagingRoot := filepath.Join(rootDir, "staging")
+			require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+			idx := &Index{
+				Config:    IndexConfig{NodeName: "node1", RootPath: rootDir, ClassName: "MyClass"},
+				getSchema: &fakeSchemaGetter{},
+				db:        stubDBWithNoLiveReindex(),
+			}
+			if tt.makeShardDir {
+				require.NoError(t, os.MkdirAll(shardPath(idx.path(), shardName), 0o755))
+			}
+
+			shardStaging := backup.NewShardStaging(stagingRoot, shardName, 255)
+			var sd backup.ShardDescriptor
+			err := idx.backupInactiveShardWithHardlinks(shardName, &sd, nil, shardStaging, newReindexGate(idx.db, reindexGateMaxAge))
+			require.ErrorIs(t, err, errShardNoLocalData)
+			require.NoDirExists(t, shardStaging.Dir)
+		})
+	}
+}
+
+func TestBackupInactiveShardSkipsUnchangedBase(t *testing.T) {
+	rootDir := t.TempDir()
+	className, shardName := "TestClass", "cold-tenant"
+	idx := newDescriptorTestIndex(t, rootDir, className, nil)
+	createColdShardFiles(t, rootDir, className, shardName)
+
+	segRel := filepath.Join(indexID(schema.ClassName(className)), shardName, "lsm", "objects", "segment-0001.db")
+	info, err := os.Stat(filepath.Join(rootDir, segRel))
+	require.NoError(t, err)
+	base := []backup.ShardAndID{{
+		BackupID: "base-backup",
+		ShardDesc: &backup.BaseShardDescriptor{
+			Name:          shardName,
+			BigFilesChunk: map[string]backup.BigFileInfo{segRel: {Size: info.Size(), ModifiedAt: info.ModTime()}},
+		},
+	}}
 	stagingRoot := filepath.Join(rootDir, "staging")
 	require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+	shardStaging := backup.NewShardStaging(stagingRoot, shardName, 255)
 
-	idx := &Index{
-		Config:    IndexConfig{NodeName: "node1", RootPath: rootDir, ClassName: "MyClass"},
-		getSchema: &fakeSchemaGetter{},
-		db:        stubDBWithNoLiveReindex(),
+	var sd backup.ShardDescriptor
+	require.NoError(t, idx.backupInactiveShardWithHardlinks(shardName, &sd, base, shardStaging, newReindexGate(idx.db, reindexGateMaxAge)))
+
+	assert.NotContains(t, sd.Files, segRel)
+	assert.Equal(t, []backup.IncrementalBackupInfo{{File: segRel}}, sd.IncrementalBackupInfo.FilesPerBackup["base-backup"])
+	for _, relPath := range append([]string{segRel}, sd.Files...) {
+		assert.FileExists(t, backup.StagedFilePath(shardStaging, relPath))
 	}
-
-	t.Run("hardlink path returns errShardNoLocalData for missing shard dir", func(t *testing.T) {
-		var sd backup.ShardDescriptor
-		err := idx.backupInactiveShardWithHardlinks(shardName, &sd, nil, stagingRoot, newReindexGate(idx.db, reindexGateMaxAge))
-		require.Error(t, err)
-		require.True(t, errors.Is(err, errShardNoLocalData), "expected errShardNoLocalData, got %v", err)
-	})
-
-	t.Run("non-hardlink path returns errShardNoLocalData for missing shard dir", func(t *testing.T) {
-		var sd backup.ShardDescriptor
-		err := idx.backupInactiveShardWithoutHardlinks(shardName, &sd, nil, newReindexGate(idx.db, reindexGateMaxAge))
-		require.Error(t, err)
-		require.True(t, errors.Is(err, errShardNoLocalData), "expected errShardNoLocalData, got %v", err)
-	})
 }
 
 // newDescriptorTestIndex creates a minimal Index wired up for testing Index.descriptor.
@@ -802,62 +873,102 @@ func TestDescriptorColdAndFrozenTenants(t *testing.T) {
 	assert.NotNil(t, desc.Schema, "Schema should be marshalled")
 }
 
-func TestDescriptorColdShardMutableFilesCopied(t *testing.T) {
+func TestBackupUnloadedLazyShardStagedFlat(t *testing.T) {
 	rootDir := t.TempDir()
-	className := "TestClass"
-	ctx := context.Background()
-
+	className, name := "TestClass", "lazy-tenant"
 	shardState := NewMultiTenantShardingStateBuilder().
-		AddTenant("cold-tenant", models.TenantActivityStatusCOLD).
+		AddTenant(name, models.TenantActivityStatusHOT).
 		WithReplicationFactor(1).
 		Build()
-
 	idx := newDescriptorTestIndex(t, rootDir, className, shardState)
-
-	// Create COLD shard files including HNSW commitlogs.
-	shardDir := filepath.Join(rootDir, indexID(schema.ClassName(className)), "cold-tenant")
-	createColdShardFiles(t, rootDir, className, "cold-tenant")
-
-	clDir := filepath.Join(shardDir, "main.hnsw.commitlog.d")
-	require.NoError(t, os.MkdirAll(clDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(clDir, "1709203456"), []byte("commitlog"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(clDir, "1709203400.condensed"), []byte("condensed"), 0o644))
+	createColdShardFiles(t, rootDir, className, name)
+	lazy := NewLazyLoadShard(context.Background(), nil, name, idx, &models.Class{Class: className},
+		nil, nil, nil, nil, false, nil)
+	idx.shards.Store(name, lazy)
 
 	var desc backup.ClassDescriptor
-	err := idx.descriptor(ctx, "test-backup", &desc, nil, nil, newReindexGate(idx.db, reindexGateMaxAge))
-	require.NoError(t, err)
+	require.NoError(t, idx.descriptor(context.Background(), "test-backup", &desc, nil, nil, newReindexGate(idx.db, reindexGateMaxAge)))
+	require.False(t, lazy.isLoaded(), "the backup must read the unloaded shard from disk")
+
 	require.Len(t, desc.Shards, 1)
-
-	stagingDir := desc.StagingDir
-	require.DirExists(t, stagingDir)
-
-	getIno := func(path string) uint64 {
-		t.Helper()
-		info, err := os.Stat(path)
-		require.NoError(t, err)
-		return info.Sys().(*syscall.Stat_t).Ino
+	require.NotEmpty(t, desc.Shards[0].Files)
+	shardStaging := backup.NewShardStaging(desc.StagingDir, name, desc.StagingNameMax)
+	for _, relPath := range desc.Shards[0].Files {
+		assert.FileExists(t, backup.StagedFilePath(shardStaging, relPath))
 	}
+}
 
-	idxID := indexID(schema.ClassName(className))
-	bucketDir := filepath.Join(shardDir, "lsm", "objects")
+// stubFSNameMax makes fsNameMax return limit and err until t ends. It returns
+// the path fsNameMax was last called with.
+func stubFSNameMax(t *testing.T, limit int, err error) *string {
+	t.Helper()
+	orig := fsNameMax
+	t.Cleanup(func() { fsNameMax = orig })
+	var calledWith string
+	fsNameMax = func(dir string) (int, error) {
+		calledWith = dir
+		return limit, err
+	}
+	return &calledWith
+}
 
-	// Mutable files: different inodes (copied).
-	walSrc := filepath.Join(bucketDir, "segment-123.wal")
-	walDst := filepath.Join(stagingDir, idxID, "cold-tenant", "lsm", "objects", "segment-123.wal")
-	assert.NotEqual(t, getIno(walSrc), getIno(walDst), "WAL should be copied")
+func TestDescriptorCutsToDetectedNameMax(t *testing.T) {
+	const className, name = "TestClass", "cold-tenant"
+	// Its staged name is 144 bytes.
+	segRel := filepath.Join(indexID(className), name, "lsm",
+		"property_productDescriptionText_searchable", "segment-1730812345678901234.l0.s4.db")
+	sum := sha256.Sum256([]byte(segRel))
+	segHash := hex.EncodeToString(sum[:])
 
-	clSrc := filepath.Join(clDir, "1709203456")
-	clDst := filepath.Join(stagingDir, idxID, "cold-tenant", "main.hnsw.commitlog.d", "1709203456")
-	assert.NotEqual(t, getIno(clSrc), getIno(clDst), "non-condensed commitlog should be copied")
+	tests := []struct {
+		name        string
+		fsLimit     int
+		fsErr       error
+		wantErr     string
+		wantNameMax int
+		wantNameLen int
+	}{
+		{name: "limit read", fsLimit: 143, wantNameMax: 143, wantNameLen: 143},
+		{name: "limit shorter than the hash", fsLimit: 63, wantErr: "at most 63 bytes"},
+		{name: "limit query fails", fsErr: errors.New("statfs failed"), wantNameMax: 255, wantNameLen: 144},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			shardState := NewMultiTenantShardingStateBuilder().
+				AddTenant(name, models.TenantActivityStatusCOLD).
+				WithReplicationFactor(1).
+				Build()
+			idx := newDescriptorTestIndex(t, rootDir, className, shardState)
+			createColdShardFiles(t, rootDir, className, name)
+			segPath := filepath.Join(rootDir, segRel)
+			require.NoError(t, os.MkdirAll(filepath.Dir(segPath), 0o755))
+			require.NoError(t, os.WriteFile(segPath, []byte("seg-data"), 0o644))
+			limitReadOn := stubFSNameMax(t, tt.fsLimit, tt.fsErr)
 
-	// Immutable files: same inodes (hard-linked).
-	segSrc := filepath.Join(bucketDir, "segment-0001.db")
-	segDst := filepath.Join(stagingDir, idxID, "cold-tenant", "lsm", "objects", "segment-0001.db")
-	assert.Equal(t, getIno(segSrc), getIno(segDst), "segment should be hard-linked")
+			var desc backup.ClassDescriptor
+			err := idx.descriptor(context.Background(), "test-backup", &desc, nil, nil, newReindexGate(idx.db, reindexGateMaxAge))
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, desc.StagingDir, *limitReadOn)
+			assert.Equal(t, tt.wantNameMax, desc.StagingNameMax)
 
-	condensedSrc := filepath.Join(clDir, "1709203400.condensed")
-	condensedDst := filepath.Join(stagingDir, idxID, "cold-tenant", "main.hnsw.commitlog.d", "1709203400.condensed")
-	assert.Equal(t, getIno(condensedSrc), getIno(condensedDst), "condensed commitlog should be hard-linked")
+			entries, err := os.ReadDir(filepath.Join(desc.StagingDir, name))
+			require.NoError(t, err)
+			var stagedName string
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), segHash) {
+					stagedName = e.Name()
+				}
+			}
+			assert.Len(t, stagedName, tt.wantNameLen)
+			_, err = desc.ShardFileSource(name).Stat(segRel)
+			require.NoError(t, err, "the uploader must resolve the name the writer staged")
+		})
+	}
 }
 
 func TestDescriptorAllFrozenTenants(t *testing.T) {
@@ -934,6 +1045,44 @@ func TestDescriptorReleaseCleansUpStagingDir(t *testing.T) {
 	assert.Nil(t, idx.lastBackup.Load(), "backup state should be reset")
 }
 
+func TestReleaseBackupForeignHalt(t *testing.T) {
+	t.Run("a halt held by another operation survives the release", func(t *testing.T) {
+		ctx := context.Background()
+		index, shard := newSharedHaltTestShard(t)
+
+		require.NoError(t, shard.HaltForTransfer(ctx, false))
+		defer func() { require.NoError(t, shard.resumeMaintenanceCycles(ctx)) }()
+
+		require.NoError(t, index.ReleaseBackup(ctx, "backup-1"))
+
+		assert.EqualValues(t, 1, shard.haltForTransferCount.Load())
+		assert.False(t, shard.cycleCallbacks.vectorCombinedCallbacksCtrl.IsActive(),
+			"vector maintenance must stay paused for the operation that halted the shard")
+		assert.False(t, shard.cycleCallbacks.geoPropsCombinedCallbacksCtrl.IsActive(),
+			"geo maintenance must stay paused for the operation that halted the shard")
+	})
+}
+
+func TestBackupableHardlinkPreflight(t *testing.T) {
+	t.Run("an unsupported filesystem refuses before any class is checked", func(t *testing.T) {
+		t.Setenv("WEAVIATE_TEST_FORCE_NO_HARDLINK", "true")
+		const className = "ClassA"
+		builder := NewMultiTenantShardingStateBuilder().WithReplicationFactor(1)
+		builder.AddTenant("cold-tenant", models.TenantActivityStatusCOLD)
+		db := backupTestDBWithColdTenants(t, []string{className}, []string{"cold-tenant"}, builder.Build())
+		var fetches atomic.Int64
+		db.SetShardReindexActivityLookup(func() (ShardReindexActivityLookup, error) {
+			fetches.Add(1)
+			return makeActivityBuilder(nil)()
+		})
+
+		err := db.Backupable(context.Background(), []string{className, "MissingClass"})
+		require.ErrorContains(t, err, "backup requires a filesystem that supports hard links")
+		assert.NotContains(t, err.Error(), "doesn't exist", "the refusal must precede the per-class checks")
+		assert.Zero(t, fetches.Load(), "the refusal must precede the reindex gate")
+	})
+}
+
 // TestDescriptorHotTenants verifies that descriptor() correctly backs up HOT
 // and COLD tenants through the same CreateBackupSnapshot interface
 func TestDescriptorHotAndColdTenants(t *testing.T) {
@@ -972,7 +1121,7 @@ func TestDescriptorHotAndColdTenants(t *testing.T) {
 		mockShard.EXPECT().preventShutdown().Return(func() {}, nil)
 		mockShard.EXPECT().
 			CreateBackupSnapshot(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-			RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ string, _ reindexGate) ([]string, error) {
+			RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ backup.ShardStaging, _ reindexGate) ([]string, error) {
 				sd.Name = name
 				sd.Node = "node1"
 				return files, nil
@@ -1026,6 +1175,62 @@ func TestDescriptorHotAndColdTenants(t *testing.T) {
 	}
 }
 
+func TestDescriptorWrapsNameTooLong(t *testing.T) {
+	const className, shardName = "TestClass", "hot-tenant"
+	nameTooLong := &os.PathError{Op: "link", Path: "staged", Err: syscall.ENAMETOOLONG}
+	tests := []struct {
+		name        string
+		fsLimit     int
+		fsErr       error
+		snapshotErr error
+		want        []string
+		wantAbsent  string
+	}{
+		{
+			name: "limit read", fsLimit: 143, snapshotErr: nameTooLong,
+			want: []string{"staged names cut to 143 bytes, the limit read on"},
+		},
+		{
+			name: "limit above 255", fsLimit: 1024, snapshotErr: nameTooLong,
+			want: []string{"staged names cut to 255 bytes, the limit read on"},
+		},
+		{
+			name: "limit query fails", fsErr: errors.New("statfs failed"), snapshotErr: nameTooLong,
+			want: []string{"staged names cut to 255 bytes because the name limit of", "could not be read"},
+		},
+		{
+			name: "other error", fsLimit: 143, snapshotErr: errors.New("out of disk"),
+			wantAbsent: "staged names cut",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			shardState := NewMultiTenantShardingStateBuilder().
+				AddTenant(shardName, models.TenantActivityStatusHOT).
+				WithReplicationFactor(1).
+				Build()
+			idx := newDescriptorTestIndex(t, t.TempDir(), className, shardState)
+			mockShard := NewMockShardLike(t)
+			mockShard.EXPECT().preventShutdown().Return(func() {}, nil)
+			mockShard.EXPECT().
+				CreateBackupSnapshot(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(nil, tt.snapshotErr)
+			idx.shards.Store(shardName, mockShard)
+			stubFSNameMax(t, tt.fsLimit, tt.fsErr)
+
+			var desc backup.ClassDescriptor
+			err := idx.descriptor(context.Background(), "test-backup", &desc, nil, nil, newReindexGate(idx.db, reindexGateMaxAge))
+			require.ErrorIs(t, err, tt.snapshotErr)
+			for _, want := range tt.want {
+				assert.ErrorContains(t, err, want)
+			}
+			if tt.wantAbsent != "" {
+				assert.NotContains(t, err.Error(), tt.wantAbsent)
+			}
+		})
+	}
+}
+
 // Asserts shardCreateLocks is released before CreateBackupSnapshot so concurrent
 // queries (via Index.getOptInitLocalShard) don't stall for the snapshot duration.
 // See weaviate/0-weaviate-issues#234.
@@ -1052,7 +1257,7 @@ func TestBackupShardWithHardlinks_ConcurrentRLockNotBlocked(t *testing.T) {
 	}, nil)
 	mockShard.EXPECT().
 		CreateBackupSnapshot(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ string, _ reindexGate) ([]string, error) {
+		RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ backup.ShardStaging, _ reindexGate) ([]string, error) {
 			sd.Name = shardName
 			sd.Node = "node1"
 			close(snapshotStarted)
@@ -1067,7 +1272,7 @@ func TestBackupShardWithHardlinks_ConcurrentRLockNotBlocked(t *testing.T) {
 	}
 	backupDone := make(chan backupResult, 1)
 	go func() {
-		sd, err := idx.backupShardWithHardlinks(ctx, shardName, nil, t.TempDir(), newReindexGate(idx.db, reindexGateMaxAge))
+		sd, err := idx.backupShardWithHardlinks(ctx, shardName, nil, t.TempDir(), 255, newReindexGate(idx.db, reindexGateMaxAge))
 		backupDone <- backupResult{sd: sd, err: err}
 	}()
 
@@ -1145,7 +1350,7 @@ func TestBackupShardWithHardlinks_ReleasesShardAfterBackupLock(t *testing.T) {
 			}, nil)
 			mockShard.EXPECT().
 				CreateBackupSnapshot(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-				RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ string, _ reindexGate) ([]string, error) {
+				RunAndReturn(func(_ context.Context, sd *backup.ShardDescriptor, _ backup.ShardStaging, _ reindexGate) ([]string, error) {
 					if tt.snapshotErr != nil {
 						return nil, tt.snapshotErr
 					}
@@ -1166,7 +1371,7 @@ func TestBackupShardWithHardlinks_ReleasesShardAfterBackupLock(t *testing.T) {
 				}}
 			}
 
-			_, err := idx.backupShardWithHardlinks(ctx, shardName, baseDescrs, t.TempDir(), newReindexGate(idx.db, reindexGateMaxAge))
+			_, err := idx.backupShardWithHardlinks(ctx, shardName, baseDescrs, t.TempDir(), 255, newReindexGate(idx.db, reindexGateMaxAge))
 			if tt.expectedErr != "" {
 				require.ErrorContains(t, err, tt.expectedErr)
 			} else {
@@ -1178,6 +1383,47 @@ func TestBackupShardWithHardlinks_ReleasesShardAfterBackupLock(t *testing.T) {
 				"backupLock must be unlocked before the shard reference is dropped")
 		})
 	}
+}
+
+// TestBackupLoadedShardStatsStagedBase pins that a loaded shard's base files
+// are compared against the staged files, which the live tree may already differ from.
+func TestBackupLoadedShardStatsStagedBase(t *testing.T) {
+	const className, shardName = "TestClass", "test-shard"
+	snapshotFile := "objects/segment-0001.db"
+	data := []byte("seg-data")
+	modTime := time.Unix(1_700_000_000, 0)
+
+	shardState := NewMultiTenantShardingStateBuilder().
+		AddTenant(shardName, models.TenantActivityStatusHOT).
+		WithReplicationFactor(1).
+		Build()
+	idx := newDescriptorTestIndex(t, t.TempDir(), className, shardState)
+	mockShard := NewMockShardLike(t)
+	mockShard.EXPECT().preventShutdown().Return(func() {}, nil)
+	mockShard.EXPECT().
+		CreateBackupSnapshot(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, _ *backup.ShardDescriptor, s backup.ShardStaging, _ reindexGate) ([]string, error) {
+			require.NoError(t, os.Mkdir(s.Dir, 0o755))
+			staged := backup.StagedFilePath(s, snapshotFile)
+			require.NoError(t, os.WriteFile(staged, data, 0o644))
+			require.NoError(t, os.Chtimes(staged, modTime, modTime))
+			return []string{snapshotFile}, nil
+		})
+	idx.shards.Store(shardName, mockShard)
+
+	baseDescrs := []*backup.BaseClassDescriptor{{
+		BackupID: "base-backup",
+		Shards: []backup.BaseShardDescriptor{{
+			Name:          shardName,
+			BigFilesChunk: map[string]backup.BigFileInfo{snapshotFile: {Size: int64(len(data)), ModifiedAt: modTime}},
+		}},
+	}}
+	sd, err := idx.backupShardWithHardlinks(context.Background(), shardName, baseDescrs, t.TempDir(), 255,
+		newReindexGate(idx.db, reindexGateMaxAge))
+	require.NoError(t, err)
+
+	assert.Empty(t, sd.Files)
+	assert.Equal(t, []backup.IncrementalBackupInfo{{File: snapshotFile}}, sd.IncrementalBackupInfo.FilesPerBackup["base-backup"])
 }
 
 // Asserts both locks are released on the preventShutdown error path — guards
@@ -1199,7 +1445,7 @@ func TestBackupShardWithHardlinks_PreventShutdownErrorReleasesLocks(t *testing.T
 	mockShard.EXPECT().preventShutdown().Return(func() {}, errors.New("shard is shutting down"))
 	idx.shards.Store(shardName, mockShard)
 
-	_, err := idx.backupShardWithHardlinks(ctx, shardName, nil, t.TempDir(), newReindexGate(idx.db, reindexGateMaxAge))
+	_, err := idx.backupShardWithHardlinks(ctx, shardName, nil, t.TempDir(), 255, newReindexGate(idx.db, reindexGateMaxAge))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "prevent shutdown")
 
@@ -1247,7 +1493,7 @@ func TestBackupDescriptorsClosesChannelWhenCancelled(t *testing.T) {
 // exists for. GoWrapper recovers a panic and lets the goroutine end, so a close
 // that is not deferred leaves the caller draining a channel with no sender.
 func TestBackupDescriptorsClosesChannelOnPanic(t *testing.T) {
-	// The integration suite exports this, which turns GoWrapper's recover off.
+	// test/run.sh turns panic recovery off, and recovery is what this test needs.
 	t.Setenv("DISABLE_RECOVERY_ON_PANIC", "false")
 
 	logger, hook := tlog.NewNullLogger()
@@ -1504,7 +1750,7 @@ func backupTestDBWithLoadedShards(t *testing.T, classNames []string, state *shar
 	db := openTestDatabase(t, t.TempDir(), state, monitoring.GetMetrics(), nil, nil, classes...)
 	t.Cleanup(func() { require.NoError(t, db.Shutdown(context.Background())) })
 	for _, className := range classNames {
-		idx := db.GetIndex(schema.ClassName(className))
+		idx := db.GetIndex(context.Background(), schema.ClassName(className))
 		require.NotNil(t, idx)
 		for _, name := range state.AllPhysicalShards() {
 			require.NoError(t, idx.LoadLocalShardForTenantAdd(context.Background(), name))
@@ -1516,4 +1762,121 @@ func backupTestDBWithLoadedShards(t *testing.T, classNames []string, state *shar
 		}
 	}
 	return db
+}
+
+// snapshotHookIndex runs onSnapshot before SnapshotMutableFiles. CreateBackupSnapshot
+// calls it after a successful halt and before its deferred resume.
+type snapshotHookIndex struct {
+	VectorIndex
+	onSnapshot func()
+}
+
+func (i *snapshotHookIndex) SnapshotMutableFiles(ctx context.Context, basePath string, dstFor func(relPath string) string) ([]string, error) {
+	i.onSnapshot()
+	return i.VectorIndex.SnapshotMutableFiles(ctx, basePath, dstFor)
+}
+
+// newResumeFailingBackupShard returns a shard whose backup snapshot fails to
+// resume. While halted, the snapshot raises the replication factor, an
+// async-replication enable that the halt skips. It then unregisters the vector
+// maintenance callbacks, so the resume fails with ErrorCallbackNotFound.
+func newResumeFailingBackupShard(t *testing.T) (*Index, *Shard) {
+	t.Helper()
+	ctx := context.Background()
+	index, shard := newSharedHaltTestShard(t)
+	index.asyncReplicationScheduler = newSchedulerForUnitTest(t)
+
+	var names []string
+	var inner VectorIndex
+	require.NoError(t, shard.ForEachVectorIndex(func(name string, vi VectorIndex) error {
+		names, inner = append(names, name), vi
+		return nil
+	}))
+	require.Len(t, names, 1)
+	shard.setVectorIndex(names[0], &snapshotHookIndex{VectorIndex: inner, onSnapshot: func() {
+		require.NoError(t, raiseFactorAndEnableAsync(ctx, shard))
+		require.False(t, asyncReplicationInstalled(shard), "the enable must be skipped while halted")
+		require.NoError(t, shard.cycleCallbacks.vectorCombinedCallbacksCtrl.Unregister(ctx))
+	}})
+	return index, shard
+}
+
+// failBackupSnapshotResume runs a backup snapshot whose halt succeeds and whose
+// resume fails, leaving the shard at halt count 0 with resumeIncomplete set.
+func failBackupSnapshotResume(t *testing.T, index *Index, shard *Shard) error {
+	t.Helper()
+	stagingRoot := backupStagingDir(index.Config.RootPath, "backup-1", index.Config.ClassName)
+	require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+	_, err := shard.CreateBackupSnapshot(context.Background(), &backup.ShardDescriptor{}, backup.NewShardStaging(stagingRoot, shard.Name(), 255),
+		newReindexGate(index.db, reindexGateMaxAge))
+	require.Zero(t, shard.haltForTransferCount.Load())
+	require.True(t, shard.resumeIncomplete.Load())
+	return err
+}
+
+// reregisterVectorCallbacks registers the vector maintenance callbacks again as
+// inactive, the state the halt left them in, so only a resume can activate them.
+func reregisterVectorCallbacks(s *Shard) {
+	cc := s.cycleCallbacks
+	cc.vectorCombinedCallbacksCtrl = cyclemanager.NewCombinedCallbackCtrl(2, s.index.logger,
+		s.index.cycleCallbacks.vectorCommitLoggerCallbacks.Register(
+			"retry/commit_logger", cc.vectorCommitLoggerCallbacks.CycleCallback, cyclemanager.AsInactive()),
+		s.index.cycleCallbacks.vectorTombstoneCleanupCallbacks.Register(
+			"retry/tombstone_cleanup", cc.vectorTombstoneCleanupCallbacks.CycleCallback, cyclemanager.AsInactive()))
+}
+
+func TestCreateBackupSnapshot(t *testing.T) {
+	t.Run("a failed resume fails the snapshot", func(t *testing.T) {
+		index, shard := newResumeFailingBackupShard(t)
+
+		err := failBackupSnapshotResume(t, index, shard)
+		require.ErrorContains(t, err, "resume maintenance after backup snapshot")
+		require.ErrorIs(t, err, cyclemanager.ErrorCallbackNotFound)
+	})
+}
+
+func TestReleaseBackupResumeRetry(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("an incomplete resume is retried and re-applies the skipped enable", func(t *testing.T) {
+		index, shard := newResumeFailingBackupShard(t)
+		require.Error(t, failBackupSnapshotResume(t, index, shard))
+		require.False(t, asyncReplicationInstalled(shard), "a failed resume must not re-apply")
+		reregisterVectorCallbacks(shard)
+
+		require.NoError(t, index.ReleaseBackup(ctx, "backup-1"))
+
+		require.Zero(t, shard.haltForTransferCount.Load())
+		require.False(t, shard.resumeIncomplete.Load())
+		require.True(t, shard.cycleCallbacks.vectorCombinedCallbacksCtrl.IsActive(), "the retry must restart vector maintenance")
+		require.True(t, asyncReplicationInstalled(shard), "the retry must re-apply the skipped enable")
+	})
+
+	t.Run("an incomplete resume under another operation's halt is left to that operation", func(t *testing.T) {
+		index, shard := newResumeFailingBackupShard(t)
+		require.Error(t, failBackupSnapshotResume(t, index, shard))
+		reregisterVectorCallbacks(shard)
+		require.NoError(t, shard.HaltForTransfer(ctx, false))
+
+		require.NoError(t, index.ReleaseBackup(ctx, "backup-1"))
+
+		require.EqualValues(t, 1, shard.haltForTransferCount.Load(), "the release must not end another operation's halt")
+		require.True(t, shard.resumeIncomplete.Load())
+		require.False(t, shard.cycleCallbacks.vectorCombinedCallbacksCtrl.IsActive(),
+			"vector maintenance must stay paused for the operation that halted the shard")
+
+		// The holder's own resume completes the unfinished one.
+		require.NoError(t, shard.resumeMaintenanceCycles(ctx))
+		require.False(t, shard.resumeIncomplete.Load())
+	})
+
+	t.Run("a cold lazy shard stays cold", func(t *testing.T) {
+		index, loaded := newSharedHaltTestShard(t)
+		cold := NewLazyLoadShard(ctx, nil, "cold", index, loaded.class, index.centralJobQueue,
+			nil, index.shardLoadLimiter, index.shardReindexer, false, index.bitmapBufPool)
+		index.shards.Store("cold", cold)
+
+		require.NoError(t, index.ReleaseBackup(ctx, "backup-1"))
+		require.False(t, cold.isLoaded(), "the release must not load the shard")
+	})
 }

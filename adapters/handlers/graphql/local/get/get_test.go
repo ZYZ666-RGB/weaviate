@@ -28,6 +28,7 @@ import (
 	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	helper "github.com/weaviate/weaviate/test/helper"
@@ -1224,6 +1225,24 @@ func TestNearVectorRanker(t *testing.T) {
 
 	resolver := newMockResolver()
 
+	t.Run("for actions with search-time hnsw ef", func(t *testing.T) {
+		query := `{ Get { SomeAction(hnsw: {ef: 128}, nearVector: {
+								vector: [0.123, 0.984]
+							}) { intField } } }`
+		ef := 128
+		expectedParams := dto.GetParams{
+			ClassName:  "SomeAction",
+			Properties: []search.SelectProperty{{Name: "intField", IsPrimitive: true}},
+			NearVector: &searchparams.NearVector{
+				Vectors: []models.Vector{[]float32{0.123, 0.984}},
+			},
+			HNSW: &searchparams.HNSW{EF: &ef},
+		}
+		resolver.On("GetClass", expectedParams).
+			Return([]interface{}{}, nil).Once()
+		resolver.AssertResolve(t, query)
+	})
+
 	t.Run("for actions", func(t *testing.T) {
 		query := `{ Get { SomeAction(nearVector: {
 								vector: [0.123, 0.984]
@@ -1917,16 +1936,40 @@ func TestGetRelation(t *testing.T) {
 
 func TestGetWithAlias(t *testing.T) {
 	t.Parallel()
-	resolver := newMockResolver()
-	expectedParams := dto.GetParams{
-		ClassName:  "SomeAction",
-		Properties: []search.SelectProperty{{Name: "intField", IsPrimitive: true}},
+	tests := []struct {
+		name    string
+		query   string
+		filters *filters.LocalFilter
+	}{
+		{
+			name:  "without where",
+			query: "{ Get { SomeActionAlias { intField } } }",
+		},
+		{
+			name:  "with where",
+			query: `{ Get { SomeActionAlias(where:{path:["intField"] operator:Equal valueInt:7}) { intField } } }`,
+			filters: &filters.LocalFilter{Root: &filters.Clause{
+				Operator: filters.OperatorEqual,
+				On:       &filters.Path{Class: "SomeAction", Property: "intField"},
+				Value:    &filters.Value{Value: 7, Type: schema.DataTypeInt},
+			}},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newMockResolver()
+			expectedParams := dto.GetParams{
+				ClassName:  "SomeAction",
+				Properties: []search.SelectProperty{{Name: "intField", IsPrimitive: true}},
+				Filters:    tt.filters,
+			}
 
-	resolver.On("GetClass", expectedParams).
-		Return(test_helper.EmptyList(), nil).Once()
+			resolver.On("GetClass", expectedParams).
+				Return(test_helper.EmptyList(), nil).Once()
 
-	resolver.AssertResolve(t, "{ Get { SomeActionAlias { intField } } }")
+			resolver.AssertResolve(t, tt.query)
+		})
+	}
 }
 
 func TestNearObject(t *testing.T) {

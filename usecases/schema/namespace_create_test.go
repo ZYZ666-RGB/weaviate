@@ -12,7 +12,9 @@
 package schema
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -23,12 +25,16 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cmd "github.com/weaviate/weaviate/cluster/proto/api"
+	clusterSchema "github.com/weaviate/weaviate/cluster/schema"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/versioned"
+	modsloads3 "github.com/weaviate/weaviate/modules/offload-s3"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
 	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/fakes"
+	"github.com/weaviate/weaviate/usecases/namespaces"
 	"github.com/weaviate/weaviate/usecases/schema/namespacing"
 	"github.com/weaviate/weaviate/usecases/sharding"
 	shardingcfg "github.com/weaviate/weaviate/usecases/sharding/config"
@@ -53,6 +59,13 @@ func (f fakeNamespacesExister) GetNamespace(name string) (cmd.Namespace, bool) {
 		return cmd.Namespace{Name: name, HomeNodes: []string{f.defaultHomeNode}, State: cmd.NamespaceStateActive}, true
 	}
 	return cmd.Namespace{}, false
+}
+
+// homeNodes seeds an active namespace customer1 with nodes as its HomeNodes.
+func homeNodes(nodes ...string) fakeNamespacesExister {
+	return fakeNamespacesExister{byName: map[string]cmd.Namespace{
+		"customer1": {Name: "customer1", HomeNodes: nodes, State: cmd.NamespaceStateActive},
+	}}
 }
 
 // newTestHandlerWithNamespaces returns a Handler that has the cluster-wide
@@ -217,53 +230,76 @@ func TestAddClass(t *testing.T) {
 	}
 }
 
-// TestAddClass_PinsShardsToNamespaceHomeNode covers the placement override
-// on NS-enabled clusters: the shard state is built with [home_node] as the
-// candidate list, instead of the full storage candidate set. NS-disabled
-// clusters fall back to the default-spread behaviour.
+// TestAddClass_PinsShardsToNamespaceHomeNode places a namespaced class on its home
+// nodes among the storage candidates, in their order. An omitted desiredCount
+// gives a shard per home node. A factor above the home-node count is refused.
 func TestAddClass_PinsShardsToNamespaceHomeNode(t *testing.T) {
 	t.Parallel()
 
 	allCandidates := []string{"node-1", "node-2", "node-3"}
 
 	tests := []struct {
-		name      string
-		enabled   bool
-		principal *models.Principal
-		exister   fakeNamespacesExister
-		inputName string
-		// allowedNodes is the set the picked shard node is expected to be
-		// a member of. With NS enabled and a pinned home_node it's the
-		// singleton {home_node}; with NS disabled InitState spreads across
-		// all storage candidates and picks one.
-		allowedNodes []string
+		name         string
+		disabled     bool // namespaces off, with a global principal
+		exister      fakeNamespacesExister
+		factor       int64
+		minFactor    int        // REPLICATION_MINIMUM_FACTOR
+		storage      []string   // defaults to allCandidates
+		desiredCount int        // sent when non-zero
+		wantShards   [][]string // every shard's BelongsToNodes, in order
+		wantErr      string
 	}{
 		{
-			name:      "NS enabled: shard pinned to namespace home_node",
-			enabled:   true,
-			principal: namespacedPrincipal("customer1"),
-			exister: fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-			}},
-			inputName:    "Movies",
-			allowedNodes: []string{"node-2"},
+			name:    "NS enabled: RF=1 takes the home node first in storage-candidate order",
+			exister: homeNodes("node-1", "node-2", "node-3"), factor: 1,
+			storage: []string{"node-3", "node-1", "node-2"}, desiredCount: 1, wantShards: [][]string{{"node-3"}},
 		},
 		{
-			name:         "NS disabled: pick from full storage candidates",
-			enabled:      false,
-			principal:    globalPrincipal(),
-			exister:      fakeNamespacesExister{},
-			inputName:    "Movies",
-			allowedNodes: allCandidates,
+			name:    "NS enabled: home nodes outside the storage candidates are skipped",
+			exister: homeNodes("node-1", "node-9", "node-8", "node-2"), factor: 2, desiredCount: 1,
+			wantShards: [][]string{{"node-1", "node-2"}},
 		},
+		{
+			// The handler's memberlist holds node-1 alone.
+			name:    "a class without desiredCount gets a shard on each home node while all of them are down",
+			exister: homeNodes("node-2", "node-3"), factor: 1, wantShards: [][]string{{"node-2"}, {"node-3"}},
+		},
+		{
+			name:    "a home node outside the storage candidates still counts towards an omitted desiredCount",
+			exister: homeNodes("node-1", "node-9"), factor: 1, wantShards: [][]string{{"node-1"}, {"node-1"}},
+		},
+		{
+			name:    "an explicit desiredCount is kept",
+			exister: homeNodes("node-1", "node-2", "node-3"), factor: 1, desiredCount: 2,
+			wantShards: [][]string{{"node-1"}, {"node-2"}},
+		},
+		{
+			name:    "NS enabled: RF above the home-node count refused",
+			exister: homeNodes("node-1", "node-2"), factor: 3, minFactor: 2,
+			wantErr: "replication factor 3 exceeds the 2 home node(s) of the namespace; lower the collection's replication factor to at most 2",
+		},
+		{
+			name:    "NS enabled: no lower factor suggested below the minimum",
+			exister: homeNodes("node-1", "node-2"), factor: 3, minFactor: 3,
+			wantErr: "replication factor 3 exceeds the 2 home node(s) of the namespace; an administrator must add home nodes",
+		},
+		{name: "NS disabled: placed on the storage candidates", disabled: true, factor: 1, wantShards: [][]string{{"node-1"}}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			handler, sm := newTestHandlerWithNamespaces(t, tt.enabled)
+			principal := namespacedPrincipal("customer1")
+			if tt.disabled {
+				principal = globalPrincipal()
+			}
+			handler, sm := newTestHandlerWithNamespaces(t, !tt.disabled)
 			sm.storageCandidates = allCandidates
+			if tt.storage != nil {
+				sm.storageCandidates = tt.storage
+			}
 			handler.namespacesExister = tt.exister
+			handler.config.Replication.MinimumFactor = tt.minFactor
 
 			var capturedState *sharding.State
 			sm.On("AddClass", mock.MatchedBy(func(c *models.Class) bool {
@@ -271,30 +307,50 @@ func TestAddClass_PinsShardsToNamespaceHomeNode(t *testing.T) {
 			}), mock.MatchedBy(func(s *sharding.State) bool {
 				capturedState = s
 				return true
-			})).Return(nil)
+			})).Return(nil).Maybe()
 
 			class := &models.Class{
-				Class:             tt.inputName,
+				Class:             "Movies",
 				Vectorizer:        "model1",
 				VectorIndexConfig: map[string]interface{}{},
-				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				ReplicationConfig: &models.ReplicationConfig{Factor: tt.factor},
 			}
-			_, _, err := handler.AddClass(context.Background(), tt.principal, class)
+			if tt.desiredCount != 0 {
+				class.ShardingConfig = map[string]any{"desiredCount": tt.desiredCount}
+			}
+			_, _, err := handler.AddClass(context.Background(), principal, class)
+			if tt.wantErr != "" {
+				require.ErrorIs(t, err, ErrValidation)
+				assert.ErrorContains(t, err, tt.wantErr)
+				assertErrorOmits(t, err, append([]string{"customer1"}, tt.exister.byName["customer1"].HomeNodes...)...)
+				sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
+				return
+			}
 			require.NoError(t, err)
 
 			require.NotNil(t, capturedState, "expected AddClass to be called with a sharding state")
-			require.Len(t, capturedState.Physical, 1, "single non-MT shard expected")
+			var shards [][]string
 			for _, phys := range capturedState.Physical {
-				require.Len(t, phys.BelongsToNodes, 1, "RF=1 should pick exactly one node")
-				assert.Contains(t, tt.allowedNodes, phys.BelongsToNodes[0])
+				shards = append(shards, phys.BelongsToNodes)
 			}
+			assert.ElementsMatch(t, tt.wantShards, shards)
 		})
 	}
 }
 
+// assertErrorOmits fails when err holds any of names. A namespaced caller
+// receives the placement and factor refusals, so they name neither the
+// namespace nor a node.
+func assertErrorOmits(t *testing.T, err error, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		assert.NotContains(t, err.Error(), name)
+	}
+}
+
 // TestAddClass_NamespacePlacementErrors covers the failure modes that
-// surface before the RAFT propose: missing namespace, missing home_node, or
-// a home_node that no longer belongs to the cluster's storage candidates.
+// surface before the RAFT propose: missing namespace, or fewer home nodes
+// among the storage candidates than the replication factor.
 func TestAddClass_NamespacePlacementErrors(t *testing.T) {
 	t.Parallel()
 
@@ -302,29 +358,24 @@ func TestAddClass_NamespacePlacementErrors(t *testing.T) {
 		name       string
 		exister    fakeNamespacesExister
 		candidates []string
+		factor     int64
+		shardCap   *runtime.DynamicValue[int]
 		wantErr    string
 	}{
 		{
-			name:       "namespace not found",
-			exister:    fakeNamespacesExister{}, // no seed
+			name:       "namespace not found under a shard cap the default count exceeds",
+			exister:    fakeNamespacesExister{},
 			candidates: []string{"node-1"},
-			wantErr:    "namespace \"customer1\" not found",
+			factor:     1,
+			shardCap:   runtime.NewDynamicValue(0),
+			wantErr:    "namespace not found",
 		},
 		{
-			name: "home_node empty",
-			exister: fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: nil, State: cmd.NamespaceStateActive},
-			}},
+			name:       "fewer home nodes among the storage candidates than the factor",
+			exister:    homeNodes("node-1", "node-9"),
 			candidates: []string{"node-1"},
-			wantErr:    "has no home_node",
-		},
-		{
-			name: "home_node not in storage candidates",
-			exister: fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-9"}, State: cmd.NamespaceStateActive},
-			}},
-			candidates: []string{"node-1"},
-			wantErr:    "is not a current storage candidate",
+			factor:     2,
+			wantErr:    "only 1 of the namespace's 2 home node(s) are storage candidates, fewer than replication factor 2",
 		},
 	}
 
@@ -334,68 +385,62 @@ func TestAddClass_NamespacePlacementErrors(t *testing.T) {
 			handler, sm := newTestHandlerWithNamespaces(t, true)
 			sm.storageCandidates = tt.candidates
 			handler.namespacesExister = tt.exister
+			handler.config.UsageLimits.MaxShardsPerCollection = tt.shardCap
 
 			class := &models.Class{
 				Class:             "Movies",
 				Vectorizer:        "model1",
 				VectorIndexConfig: map[string]interface{}{},
-				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				ReplicationConfig: &models.ReplicationConfig{Factor: tt.factor},
 			}
 			_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.ErrorContains(t, err, tt.wantErr)
+			assertErrorOmits(t, err, "customer1", "node-1", "node-9")
 		})
 	}
 }
 
-// TestAddClass_RejectsExplicitDesiredCount asserts an explicit
-// desiredCount != 1 is rejected before the propose runs on non-MT
-// classes. MT classes can't reach this check because an upstream
-// validator already rejects any ShardingConfig combined with a
-// MultiTenancyConfig — covered separately by
-// TestAddClass_MTRejectsShardingConfig.
-func TestAddClass_RejectsExplicitDesiredCount(t *testing.T) {
+// TestAddClass_RejectsZeroDesiredCount refuses a namespaced single-tenant class
+// that sends a desiredCount of 0.
+func TestAddClass_RejectsZeroDesiredCount(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name         string
-		desiredCount any
-		wantErrSub   string
-	}{
-		{name: "explicit 3", desiredCount: 3, wantErrSub: "desiredCount is limited to 1"},
-		{name: "explicit 0", desiredCount: 0, wantErrSub: "desiredCount is limited to 1"},
-		{name: "explicit 2 as float64 (JSON shape)", desiredCount: float64(2), wantErrSub: "desiredCount is limited to 1"},
+	handler, sm := newTestHandlerWithNamespaces(t, true)
+	sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
+	handler.namespacesExister = homeNodes("node-1")
+	class := &models.Class{
+		Class:             "Movies",
+		Vectorizer:        "model1",
+		VectorIndexConfig: map[string]interface{}{},
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		ShardingConfig:    map[string]any{"desiredCount": 0},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			handler, sm := newTestHandlerWithNamespaces(t, true)
-			sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
-			handler.namespacesExister = fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-			}}
-
-			class := &models.Class{
-				Class:             "Movies",
-				Vectorizer:        "model1",
-				VectorIndexConfig: map[string]interface{}{},
-				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
-				ShardingConfig:    map[string]interface{}{"desiredCount": tt.desiredCount},
-			}
-			_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErrSub)
-			sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
-		})
-	}
+	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
+	require.ErrorContains(t, err, "desiredCount must be between 1 and 512, got: 0")
+	sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
 }
 
-// TestAddClass_MTRejectsShardingConfig locks in the existing constraint
-// that MT classes cannot carry a ShardingConfig at all. This is what
-// makes the desiredCount reject above safe to run uniformly: any MT class
-// with a shardingConfig is rejected up-front before
-// rejectExplicitMultiShardOnNamespacedClass would even be reached.
+// TestAddClass_NamespacedParseErrorRefused refuses a namespaced create whose
+// shardingConfig fails to parse, before AddClass is proposed.
+func TestAddClass_NamespacedParseErrorRefused(t *testing.T) {
+	t.Parallel()
+	handler, sm := newTestHandlerWithNamespaces(t, true)
+	sm.storageCandidates = []string{"node-1"}
+	handler.namespacesExister = homeNodes("node-1")
+	class := &models.Class{
+		Class:             "Movies",
+		Vectorizer:        "model1",
+		VectorIndexConfig: map[string]interface{}{},
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		ShardingConfig:    map[string]any{"desiredCount": -1},
+	}
+	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
+	require.ErrorContains(t, err, "desiredCount must not be negative")
+	sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
+}
+
+// TestAddClass_MTRejectsShardingConfig refuses up front a multi-tenant class
+// that carries a shardingConfig.
 func TestAddClass_MTRejectsShardingConfig(t *testing.T) {
 	t.Parallel()
 	handler, sm := newTestHandlerWithNamespaces(t, true)
@@ -417,126 +462,9 @@ func TestAddClass_MTRejectsShardingConfig(t *testing.T) {
 	assert.Contains(t, err.Error(), "cannot have both shardingConfig and multiTenancyConfig")
 }
 
-// TestAddClass_AcceptsExplicitDesiredCountOne accepts the only compatible
-// explicit value.
-func TestAddClass_AcceptsExplicitDesiredCountOne(t *testing.T) {
-	t.Parallel()
-
-	handler, sm := newTestHandlerWithNamespaces(t, true)
-	sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
-	handler.namespacesExister = fakeNamespacesExister{byName: map[string]cmd.Namespace{
-		"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-	}}
-	sm.On("AddClass", mock.Anything, mock.Anything).Return(nil)
-
-	class := &models.Class{
-		Class:             "Movies",
-		Vectorizer:        "model1",
-		VectorIndexConfig: map[string]interface{}{},
-		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
-		ShardingConfig:    map[string]interface{}{"desiredCount": 1},
-	}
-	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
-	require.NoError(t, err)
-}
-
-// TestAddClass_OmittedShardingConfigPinsToHomeNode covers the implicit
-// path: no ShardingConfig → parser default → override caps to 1.
-func TestAddClass_OmittedShardingConfigPinsToHomeNode(t *testing.T) {
-	t.Parallel()
-
-	handler, sm := newTestHandlerWithNamespaces(t, true)
-	sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
-	handler.namespacesExister = fakeNamespacesExister{byName: map[string]cmd.Namespace{
-		"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-	}}
-
-	var capturedClass *models.Class
-	var capturedState *sharding.State
-	sm.On("AddClass", mock.MatchedBy(func(c *models.Class) bool {
-		capturedClass = c
-		return c != nil
-	}), mock.MatchedBy(func(s *sharding.State) bool {
-		capturedState = s
-		return true
-	})).Return(nil)
-
-	class := &models.Class{
-		Class:             "Movies",
-		Vectorizer:        "model1",
-		VectorIndexConfig: map[string]interface{}{},
-		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
-	}
-	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
-	require.NoError(t, err)
-
-	require.NotNil(t, capturedClass)
-	got, ok := capturedClass.ShardingConfig.(shardingcfg.Config)
-	require.True(t, ok, "ShardingConfig should be shardingcfg.Config, got %T", capturedClass.ShardingConfig)
-	assert.Equal(t, 1, got.DesiredCount, "override caps DesiredCount to len(candidates)")
-	assert.Equal(t, got.DesiredCount, got.ActualCount)
-	assert.Equal(t, got.DesiredCount*got.VirtualPerPhysical, got.DesiredVirtualCount)
-
-	require.NotNil(t, capturedState)
-	require.Len(t, capturedState.Physical, 1, "expected one physical shard after override")
-	for _, phys := range capturedState.Physical {
-		assert.Equal(t, []string{"node-2"}, phys.BelongsToNodes)
-	}
-}
-
-// TestAddClass_ShardCapAppliesAfterOverride regression-guards the
-// ordering: shard cap must evaluate the post-override DesiredCount.
-func TestAddClass_ShardCapAppliesAfterOverride(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name          string
-		shardCap      int
-		expectExceeds bool
-	}{
-		{name: "cap=1, post-override DesiredCount=1 fits", shardCap: 1, expectExceeds: false},
-		{name: "cap=0, post-override DesiredCount=1 still over", shardCap: 0, expectExceeds: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			handler, sm := newTestHandlerWithNamespaces(t, true)
-			sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
-			handler.namespacesExister = fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-			}}
-			handler.config.UsageLimits.MaxShardsPerCollection = runtime.NewDynamicValue(tt.shardCap)
-
-			if !tt.expectExceeds {
-				sm.On("AddClass", mock.Anything, mock.Anything).Return(nil)
-			}
-
-			class := &models.Class{
-				Class:             "Movies",
-				Vectorizer:        "model1",
-				VectorIndexConfig: map[string]interface{}{},
-				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
-			}
-			_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
-
-			if tt.expectExceeds {
-				require.Error(t, err)
-				le, ok := usagelimits.AsLimitExceeded(err)
-				require.True(t, ok, "expected *LimitExceededError, got %T: %v", err, err)
-				assert.Equal(t, usagelimits.LimitShards, le.Limit)
-				assert.Equal(t, int64(tt.shardCap), le.Value)
-			} else {
-				require.NoError(t, err, "override should reduce DesiredCount to 1 before the cap check")
-			}
-		})
-	}
-}
-
-// TestAddTenants_PinsShardsToNamespaceHomeNode covers the placement
-// override for tenant creation on NS-enabled clusters: the AddTenants RPC
-// is built with ClusterNodes=[home_node]. NS-disabled clusters fall back
-// to the full storage candidate set.
+// TestAddTenants_PinsShardsToNamespaceHomeNode checks that a tenant create
+// sends every home node that is a storage candidate on NS-enabled clusters,
+// and every storage candidate on NS-disabled clusters.
 func TestAddTenants_PinsShardsToNamespaceHomeNode(t *testing.T) {
 	t.Parallel()
 
@@ -544,38 +472,35 @@ func TestAddTenants_PinsShardsToNamespaceHomeNode(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		enabled   bool
-		principal *models.Principal
+		disabled  bool // namespaces off, with a global principal
 		exister   fakeNamespacesExister
-		class     string
+		factor    int
 		wantNodes []string
+		wantErr   string
 	}{
+		{name: "NS enabled: ClusterNodes is the home node", exister: homeNodes("node-2"), factor: 1, wantNodes: []string{"node-2"}},
 		{
-			name:      "NS enabled: ClusterNodes pinned to home_node",
-			enabled:   true,
-			principal: namespacedPrincipal("customer1"),
-			exister: fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-			}},
-			class:     "Movies",
-			wantNodes: []string{"node-2"},
+			name:    "NS enabled: a factor of 0 with no home node a storage candidate is refused",
+			exister: homeNodes("node-9"), wantErr: "only 0 of the namespace's 1 home node(s)",
 		},
 		{
-			name:      "NS disabled: ClusterNodes is the full candidate set",
-			enabled:   false,
-			principal: globalPrincipal(),
-			exister:   fakeNamespacesExister{},
-			class:     "Movies",
-			wantNodes: allCandidates,
+			name:    "NS enabled: fewer home nodes among the storage candidates than RF is refused",
+			exister: homeNodes("node-1", "node-9"), factor: 2, wantErr: "only 1 of the namespace's 2 home node(s) are storage candidates",
 		},
+		{name: "NS disabled: ClusterNodes is the full candidate set", disabled: true, wantNodes: allCandidates},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			handler, sm := newTestHandlerWithNamespaces(t, tt.enabled)
+			principal := namespacedPrincipal("customer1")
+			if tt.disabled {
+				principal = globalPrincipal()
+			}
+			handler, sm := newTestHandlerWithNamespaces(t, !tt.disabled)
 			sm.storageCandidates = allCandidates
 			handler.namespacesExister = tt.exister
+			sm.On("ClassInfo", mock.Anything).Return(clusterSchema.ClassInfo{ReplicationFactor: tt.factor}).Maybe()
 
 			var captured *cmd.AddTenantsRequest
 			sm.On("AddTenants", mock.Anything, mock.MatchedBy(func(req *cmd.AddTenantsRequest) bool {
@@ -583,8 +508,17 @@ func TestAddTenants_PinsShardsToNamespaceHomeNode(t *testing.T) {
 				return true
 			})).Return(nil)
 
-			_, err := handler.AddTenants(context.Background(), tt.principal, tt.class,
+			seeded := slices.Clone(tt.exister.byName["customer1"].HomeNodes)
+			_, err := handler.AddTenants(context.Background(), principal, "Movies",
 				[]*models.Tenant{{Name: "T1"}, {Name: "T2"}})
+			assert.Equal(t, seeded, tt.exister.byName["customer1"].HomeNodes,
+				"placement must leave the namespace's home nodes unchanged")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assertErrorOmits(t, err, "customer1", "node-9")
+				assert.Nil(t, captured, "nothing may be proposed")
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, captured, "expected AddTenants to be called")
 			assert.Equal(t, tt.wantNodes, captured.ClusterNodes)
@@ -592,62 +526,121 @@ func TestAddTenants_PinsShardsToNamespaceHomeNode(t *testing.T) {
 	}
 }
 
-// TestUpdateTenants_PinsShardsToNamespaceHomeNode covers the placement
-// override on the UpdateTenants path. The candidate list is consumed by
-// the apply-side unfreeze flow (GetPartitions), so pinning to [home_node]
-// here is what lands a reactivated tenant back on the namespace's home
-// node. Non-unfreeze transitions ignore the candidate list, so we just
-// assert what's serialized in the propose payload.
+// offloadModuleConfig enables offload-s3, which a FROZEN tenant update requires.
+type offloadModuleConfig struct{ fakeModuleConfig }
+
+func (*offloadModuleConfig) GetByName(name string) modulecapabilities.Module {
+	if name == modsloads3.Name {
+		return &modsloads3.Module{}
+	}
+	return nil
+}
+
+// TestUpdateTenants_PinsShardsToNamespaceHomeNode checks that a namespaced
+// unfreeze runs the home-node check and sends every home node that is a storage
+// candidate, and any other namespaced update sends nil ClusterNodes.
 func TestUpdateTenants_PinsShardsToNamespaceHomeNode(t *testing.T) {
 	t.Parallel()
 
+	const (
+		hot      = models.TenantActivityStatusHOT
+		cold     = models.TenantActivityStatusCOLD
+		frozen   = models.TenantActivityStatusFROZEN
+		freezing = models.TenantActivityStatusFREEZING
+	)
 	allCandidates := []string{"node-1", "node-2", "node-3"}
+	missingHomeNode := "only 0 of the namespace's 1 home node(s) are storage candidates"
 
+	// held is the status the leader holds.
+	type tenantUpdate struct{ name, held, requested string }
 	tests := []struct {
 		name      string
-		enabled   bool
-		principal *models.Principal
-		exister   fakeNamespacesExister
-		class     string
+		disabled  bool   // namespaces off, with a global principal
+		global    bool   // a global principal on a namespaces-enabled cluster
+		homeNode  string // customer1's one home node; node-9, which is no storage candidate, when empty
+		offload   bool   // offload-s3 is enabled, which a FROZEN request requires
+		tenants   []tenantUpdate
+		localHOT  bool // this node's own schema still holds every tenant HOT
+		leaderErr error
 		wantNodes []string
+		wantErr   string
 	}{
+		{name: "NS enabled: an unfreeze sends the home node", homeNode: "node-2", tenants: []tenantUpdate{{"T1", frozen, hot}}, wantNodes: []string{"node-2"}},
 		{
-			name:      "NS enabled: ClusterNodes pinned to home_node",
-			enabled:   true,
-			principal: namespacedPrincipal("customer1"),
-			exister: fakeNamespacesExister{byName: map[string]cmd.Namespace{
-				"customer1": {Name: "customer1", HomeNodes: []string{"node-2"}, State: cmd.NamespaceStateActive},
-			}},
-			class:     "Movies",
-			wantNodes: []string{"node-2"},
+			name:     "NS enabled: an unfreeze sends the home node while this node still reads the tenant as HOT",
+			homeNode: "node-2", tenants: []tenantUpdate{{"T1", frozen, hot}}, localHOT: true, wantNodes: []string{"node-2"},
 		},
 		{
-			name:      "NS disabled: ClusterNodes is the full candidate set",
-			enabled:   false,
-			principal: globalPrincipal(),
-			exister:   fakeNamespacesExister{},
-			class:     "Movies",
-			wantNodes: allCandidates,
+			name:     "NS enabled: a failed leader read refuses the update",
+			homeNode: "node-2", tenants: []tenantUpdate{{"T1", hot, cold}}, leaderErr: errors.New("leader unreachable"), wantErr: "leader unreachable",
+		},
+		{name: "NS disabled: ClusterNodes is the full candidate set", disabled: true, tenants: []tenantUpdate{{"T1", hot, hot}}, wantNodes: allCandidates},
+		{
+			name:   "NS enabled: an unqualified class runs the home-node check on every update",
+			global: true, tenants: []tenantUpdate{{"T1", hot, cold}}, wantErr: "expected namespace-qualified class name",
+		},
+		{
+			name:    "NS enabled: one unfreeze among HOT->COLD changes is refused",
+			tenants: []tenantUpdate{{"T1", hot, cold}, {"T2", frozen, hot}, {"T3", hot, cold}}, wantErr: missingHomeNode,
+		},
+		{name: "NS enabled: FROZEN->COLD is refused", tenants: []tenantUpdate{{"T1", frozen, cold}}, wantErr: missingHomeNode},
+		{name: "NS enabled: FREEZING->HOT is refused", tenants: []tenantUpdate{{"T1", freezing, hot}}, wantErr: missingHomeNode},
+		{name: "NS enabled: HOT->COLD skips the home-node check", tenants: []tenantUpdate{{"T1", hot, cold}}},
+		{
+			name:    "NS enabled: a re-sent freeze of a FREEZING tenant skips the home-node check",
+			offload: true, tenants: []tenantUpdate{{"T1", freezing, frozen}},
+		},
+		{
+			name:    "NS enabled: a re-sent HOT of an UNFREEZING tenant skips the home-node check",
+			tenants: []tenantUpdate{{"T1", models.TenantActivityStatusUNFREEZING, hot}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			handler, sm := newTestHandlerWithNamespaces(t, tt.enabled)
+			principal := namespacedPrincipal("customer1")
+			if tt.disabled || tt.global {
+				principal = globalPrincipal()
+			}
+			handler, sm := newTestHandlerWithNamespaces(t, !tt.disabled)
 			sm.storageCandidates = allCandidates
-			handler.namespacesExister = tt.exister
+			handler.namespacesExister = homeNodes(cmp.Or(tt.homeNode, "node-9"))
+			if tt.offload {
+				handler.moduleConfig = &offloadModuleConfig{}
+			}
+			sm.On("ClassInfo", mock.Anything).Return(clusterSchema.ClassInfo{ReplicationFactor: 1}).Maybe()
+
+			held := make(map[string]string, len(tt.tenants))
+			local := make(map[string]string, len(tt.tenants))
+			names := make([]string, len(tt.tenants))
+			requested := make([]*models.Tenant, len(tt.tenants))
+			for i, tenant := range tt.tenants {
+				held[tenant.name] = tenant.held
+				local[tenant.name] = tenant.held
+				if tt.localHOT {
+					local[tenant.name] = hot
+				}
+				names[i] = tenant.name
+				requested[i] = &models.Tenant{Name: tenant.name, ActivityStatus: tenant.requested}
+			}
 
 			var captured *cmd.UpdateTenantsRequest
 			sm.On("UpdateTenants", mock.Anything, mock.MatchedBy(func(req *cmd.UpdateTenantsRequest) bool {
 				captured = req
 				return true
 			})).Return(nil)
-			sm.On("TenantsShardsStatusWithVersion", mock.Anything, uint64(0), mock.Anything, mock.Anything).
-				Return(map[string]string{"T1": models.TenantActivityStatusHOT}, nil)
+			sm.On("TenantsShardsFromLeader", mock.Anything, names).Return(held, tt.leaderErr)
+			sm.On("TenantsShardsStatusWithVersion", mock.Anything, uint64(0), mock.Anything, names).
+				Return(local, nil)
 
-			_, err := handler.UpdateTenants(context.Background(), tt.principal, tt.class,
-				[]*models.Tenant{{Name: "T1", ActivityStatus: models.TenantActivityStatusHOT}})
+			_, err := handler.UpdateTenants(context.Background(), principal, "Movies", requested)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assertErrorOmits(t, err, "customer1", "node-9")
+				assert.Nil(t, captured, "nothing may be proposed")
+				return
+			}
 			require.NoError(t, err)
 			require.NotNil(t, captured, "expected UpdateTenants to be called")
 			assert.Equal(t, tt.wantNodes, captured.ClusterNodes)
@@ -703,6 +696,22 @@ func TestAddAlias(t *testing.T) {
 			wantErrMsg: "is not a valid alias name",
 		},
 		{
+			name:       "namespaced principal empty alias named in error",
+			enabled:    true,
+			principal:  namespacedPrincipal("customer1"),
+			alias:      "",
+			class:      "Movies",
+			wantErrMsg: "alias name must not be empty",
+		},
+		{
+			name:       "namespaced principal empty target named in error",
+			enabled:    true,
+			principal:  namespacedPrincipal("customer1"),
+			alias:      "Films",
+			class:      "",
+			wantErrMsg: "class name must not be empty",
+		},
+		{
 			name:       "alias first letter whose uppercase is ASCII rejected",
 			enabled:    false,
 			principal:  globalPrincipal(),
@@ -742,7 +751,7 @@ func TestAddAlias(t *testing.T) {
 func TestUpdateAlias_RejectsCrossNamespaceTarget(t *testing.T) {
 	t.Parallel()
 	handler, sm := newTestHandlerWithNamespaces(t, true)
-	sm.On("GetAliases", mock.Anything, "customer1:Films", mock.Anything).
+	sm.On("AliasesFromLeader", mock.Anything, "customer1:Films", mock.Anything).
 		Return([]*models.Alias{{Alias: "customer1:Films", Class: "customer1:Movies"}}, nil)
 	sm.On("ReadOnlyClass", "customer2:Secret").Return(&models.Class{Class: "customer2:Secret"})
 	sm.On("ReplaceAlias", mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -893,7 +902,7 @@ func TestUpdateClass_QualifiesPropertyDataTypes(t *testing.T) {
 			sm.On("ReadOnlyClassesFromLeader", mock.Anything).Return(map[string]versioned.Class{}, nil).Maybe()
 
 			var captured *models.Class
-			sm.On("UpdateClass", mock.MatchedBy(func(c *models.Class) bool {
+			sm.On("ReplaceClass", mock.MatchedBy(func(c *models.Class) bool {
 				captured = c
 				return true
 			}), mock.Anything, cmd.ClassUpdateOriginUser).Return(nil).Maybe()
@@ -928,6 +937,160 @@ func TestUpdateClass_QualifiesPropertyDataTypes(t *testing.T) {
 			require.Equal(t, tt.storedClass, captured.Class)
 			require.Len(t, captured.Properties, 1)
 			assert.Equal(t, tt.wantStoredDT, captured.Properties[0].DataType)
+		})
+	}
+}
+
+// TestUpdateClass_NamespaceFactorAboveHomeNodes pins that UpdateClass refuses
+// a factor above the namespace's HomeNodes count before anything is proposed.
+func TestUpdateClass_NamespaceFactorAboveHomeNodes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		exister fakeNamespacesExister
+		mt      bool
+		// owners is the one shard's BelongsToNodes of a class that is not MT.
+		owners  []string
+		factor  int64
+		wantErr string
+	}{
+		{
+			name:    "MT class with no tenants raised above the home-node count",
+			exister: homeNodes("node-1"),
+			mt:      true,
+			factor:  3,
+			wantErr: "replication factor 3 exceeds the 1 home node(s) of the namespace",
+		},
+		{
+			name:    "class with one shard raised above the home-node count",
+			exister: homeNodes("node-1"),
+			owners:  []string{"node-1"},
+			factor:  2,
+			wantErr: "replication factor 2 exceeds the 1 home node(s) of the namespace",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, sm := newTestHandlerWithNamespaces(t, true)
+			handler.namespacesExister = tt.exister
+			principal, bodyName, storedName := namespacedPrincipal("customer1"), "Movies", "customer1:Movies"
+
+			class := func(name string, factor int64) *models.Class {
+				return &models.Class{
+					Class:              name,
+					Vectorizer:         "model1",
+					VectorIndexConfig:  map[string]interface{}{},
+					ReplicationConfig:  &models.ReplicationConfig{Factor: factor},
+					MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: tt.mt},
+				}
+			}
+			stored := class(storedName, 1)
+			state := &sharding.State{PartitioningEnabled: tt.mt, Physical: map[string]sharding.Physical{}}
+			if tt.owners != nil {
+				state.Physical["S1"] = sharding.Physical{Name: "S1", BelongsToNodes: tt.owners}
+			}
+			sm.On("ReadOnlyClass", storedName).Return(stored).Maybe()
+			sm.On("ReadOnlyClassesFromLeader", mock.Anything).Return(map[string]versioned.Class{}, nil).Maybe()
+			sm.On("Read", storedName, mock.Anything).Run(func(args mock.Arguments) {
+				reader := args.Get(1).(func(*models.Class, *sharding.State) error)
+				_ = reader(stored, state)
+			}).Return(nil).Maybe()
+
+			err := handler.UpdateClass(context.Background(), principal, bodyName, class(bodyName, tt.factor))
+			require.ErrorIs(t, err, ErrValidation)
+			assert.ErrorContains(t, err, tt.wantErr)
+			assertErrorOmits(t, err, append([]string{"customer1"}, tt.exister.byName["customer1"].HomeNodes...)...)
+			sm.AssertNotCalled(t, "ReplaceClass", mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
+// nodeCountClusterState reports nodeCount from NodeCount, where
+// fakes.FakeClusterState reports 1.
+type nodeCountClusterState struct {
+	*fakes.FakeClusterState
+	nodeCount int
+}
+
+func (s nodeCountClusterState) NodeCount() int { return s.nodeCount }
+
+// TestUpdateClass_DefaultShardCount pins the desiredCount UpdateClass fills in
+// when the body omits it, and its refusal of a namespace not found.
+func TestUpdateClass_DefaultShardCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		global           bool
+		namespaceMissing bool
+		wantCount        int
+	}{
+		{
+			// Of the two home nodes, memberlist lists node-2 alone.
+			name:      "namespaced class counts its home nodes, one of them down",
+			wantCount: 2,
+		},
+		{
+			name:      "class with no namespace counts NodeCount",
+			global:    true,
+			wantCount: 3,
+		},
+		{
+			name:             "namespace not found",
+			namespaceMissing: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, sm := newTestHandlerWithNamespaces(t, true)
+			handler.namespacesExister = homeNodes("node-1", "node-2")
+			if tt.namespaceMissing {
+				handler.namespacesExister = fakeNamespacesExister{}
+			}
+			handler.clusterState = fakes.NewFakeClusterState("node-2", "node-3")
+			handler.parser = *NewParser(nodeCountClusterState{fakes.NewFakeClusterState(), 3},
+				dummyParseVectorConfig, &fakeValidator{}, fakeModulesProvider{}, nil, nil)
+			sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
+
+			principal, storedName := namespacedPrincipal("customer1"), "customer1:Movies"
+			if tt.global {
+				principal, storedName = globalPrincipal(), "Movies"
+			}
+			stored := &models.Class{
+				Class:             storedName,
+				Vectorizer:        "model1",
+				VectorIndexConfig: map[string]interface{}{},
+				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				ShardingConfig:    shardingcfg.Config{DesiredCount: tt.wantCount},
+			}
+			sm.On("ReadOnlyClass", storedName).Return(stored).Maybe()
+			sm.On("ReadOnlyClassesFromLeader", mock.Anything).Return(map[string]versioned.Class{}, nil).Maybe()
+			var captured *models.Class
+			sm.On("ReplaceClass", mock.MatchedBy(func(c *models.Class) bool {
+				captured = c
+				return true
+			}), mock.Anything, cmd.ClassUpdateOriginUser).Return(nil).Maybe()
+
+			body := &models.Class{
+				Class:             "Movies",
+				Vectorizer:        "model1",
+				VectorIndexConfig: map[string]interface{}{},
+				ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+			}
+			err := handler.UpdateClass(context.Background(), principal, "Movies", body)
+			if tt.namespaceMissing {
+				require.ErrorIs(t, err, namespaces.ErrNotFound)
+				sm.AssertNotCalled(t, "ReplaceClass", mock.Anything, mock.Anything, mock.Anything)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, captured, "expected ReplaceClass to be called")
+			assert.Equal(t, tt.wantCount, captured.ShardingConfig.(shardingcfg.Config).DesiredCount)
 		})
 	}
 }
@@ -1004,4 +1167,47 @@ func TestAddClass_NamespacedCollectionLimit(t *testing.T) {
 			sm.AssertExpectations(t)
 		})
 	}
+}
+
+// TestAddClass_NamespaceChecksRunAfterAuthorize pins that a namespaced caller
+// the authorizer denies gets that denial, not a placement or factor refusal.
+func TestAddClass_NamespaceChecksRunAfterAuthorize(t *testing.T) {
+	t.Parallel()
+	handler, sm := newTestHandlerWithNamespaces(t, true)
+	handler.namespacesExister = homeNodes("node-1")
+	denied := errors.New("denied")
+	authorizer := mocks.NewMockAuthorizer()
+	authorizer.SetErr(denied)
+	handler.Authorizer = authorizer
+
+	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), &models.Class{
+		Class:             "Movies",
+		Vectorizer:        "model1",
+		VectorIndexConfig: map[string]interface{}{},
+		ReplicationConfig: &models.ReplicationConfig{Factor: 3},
+	})
+	require.ErrorIs(t, err, denied)
+	sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
+}
+
+// TestAddClass_NamespacedVirtualPerPhysicalBound refuses a namespaced class
+// whose virtualPerPhysical is above the maximum.
+func TestAddClass_NamespacedVirtualPerPhysicalBound(t *testing.T) {
+	t.Parallel()
+
+	handler, sm := newTestHandlerWithNamespaces(t, true)
+	sm.storageCandidates = []string{"node-1", "node-2", "node-3"}
+	handler.namespacesExister = homeNodes("node-1")
+
+	class := &models.Class{
+		Class:             "Movies",
+		Vectorizer:        "model1",
+		VectorIndexConfig: map[string]interface{}{},
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		ShardingConfig:    map[string]interface{}{"virtualPerPhysical": float64(400_000)},
+	}
+	_, _, err := handler.AddClass(context.Background(), namespacedPrincipal("customer1"), class)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "virtualPerPhysical must be between 1 and 1024")
+	sm.AssertNotCalled(t, "AddClass", mock.Anything, mock.Anything)
 }

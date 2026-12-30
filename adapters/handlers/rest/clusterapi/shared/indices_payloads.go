@@ -58,32 +58,28 @@ const (
 const OverwriteEncodingHeaderRaw = "raw"
 
 type indicesPayloads struct {
-	ErrorList                  errorListPayload
-	SingleObject               singleObjectPayload
-	MergeDoc                   mergeDocPayload
-	ObjectList                 objectListPayload
-	VersionedObjectList        versionedObjectListPayload
-	SearchResults              searchResultsPayload
-	SearchParams               searchParamsPayload
-	VectorDistanceParams       vectorDistanceParamsPayload
-	VectorDistanceResults      vectorDistanceResultsPayload
-	ReferenceList              referenceListPayload
-	AggregationParams          aggregationParamsPayload
-	AggregationResult          aggregationResultPayload
-	FindUUIDsParams            findUUIDsParamsPayload
-	FindUUIDsResults           findUUIDsResultsPayload
-	BatchDeleteParams          batchDeleteParamsPayload
-	BatchDeleteResults         batchDeleteResultsPayload
-	GetShardQueueSizeParams    getShardQueueSizeParamsPayload
-	GetShardQueueSizeResults   getShardQueueSizeResultsPayload
-	GetShardStatusParams       getShardStatusParamsPayload
-	GetShardStatusResults      getShardStatusResultsPayload
-	UpdateShardStatusParams    updateShardStatusParamsPayload
-	UpdateShardsStatusResults  updateShardsStatusResultsPayload
-	ShardFiles                 shardFilesPayload
-	ShardFileMetadataResults   shardFileMetadataResultsPayload
-	ShardFilesResults          shardFilesResultsPayload
-	AsyncReplicationTargetNode asyncReplicationTargetNode
+	ErrorList                errorListPayload
+	SingleObject             singleObjectPayload
+	MergeDoc                 mergeDocPayload
+	ObjectList               objectListPayload
+	VersionedObjectList      versionedObjectListPayload
+	SearchResults            searchResultsPayload
+	SearchParams             searchParamsPayload
+	VectorDistanceParams     vectorDistanceParamsPayload
+	VectorDistanceResults    vectorDistanceResultsPayload
+	ReferenceList            referenceListPayload
+	AggregationParams        aggregationParamsPayload
+	AggregationResult        aggregationResultPayload
+	FindUUIDsParams          findUUIDsParamsPayload
+	FindUUIDsResults         findUUIDsResultsPayload
+	BatchDeleteParams        batchDeleteParamsPayload
+	BatchDeleteResults       batchDeleteResultsPayload
+	GetShardQueueSizeParams  getShardQueueSizeParamsPayload
+	GetShardQueueSizeResults getShardQueueSizeResultsPayload
+	GetShardStatusParams     getShardStatusParamsPayload
+	GetShardStatusResults    getShardStatusResultsPayload
+	ShardFileMetadataResults shardFileMetadataResultsPayload
+	ShardFilesResults        shardFilesResultsPayload
 }
 
 type shardFileMetadataResultsPayload struct{}
@@ -120,20 +116,6 @@ func (p shardFilesResultsPayload) Unmarshal(in []byte) ([]string, error) {
 		return nil, fmt.Errorf("unmarshal shard files: %w", err)
 	}
 	return shardFiles, nil
-}
-
-type asyncReplicationTargetNode struct{}
-
-func (p asyncReplicationTargetNode) MIME() string {
-	return "application/vnd.weaviate.asyncreplicationtargetnode+json"
-}
-
-func (p asyncReplicationTargetNode) SetContentTypeHeaderReq(r *http.Request) {
-	r.Header.Set("content-type", p.MIME())
-}
-
-func (p asyncReplicationTargetNode) Marshal(in additional.AsyncReplicationTargetNodeOverride) ([]byte, error) {
-	return json.Marshal(in)
 }
 
 type errorListPayload struct{}
@@ -726,6 +708,11 @@ type searchParametersPayload struct {
 	TargetVectors     []string                     `json:"TargetVectors"`
 	TargetCombination *dto.TargetCombination       `json:"targetCombination"`
 	Properties        []string                     `json:"properties"`
+	// HNSWEF is the search-time HNSW ef. Nil keeps the index configuration.
+	// Older nodes ignore the field; a missing field unmarshals as nil.
+	HNSWEF *int `json:"hnswEf,omitempty"`
+	// nil means defaults; older nodes ignore the key
+	VectorIndexParams *searchparams.VectorIndexParams `json:"vectorIndexParams,omitempty"`
 }
 
 func (p *searchParametersPayload) UnmarshalJSON(data []byte) error {
@@ -781,6 +768,8 @@ func (p searchParamsPayload) Marshal(vectors []models.Vector, targetVectors []st
 	filter *filters.LocalFilter, keywordRanking *searchparams.KeywordRanking,
 	sort []filters.Sort, cursor *filters.Cursor, groupBy *searchparams.GroupBy,
 	addP additional.Properties, targetCombination *dto.TargetCombination, properties []string,
+	hnswEf *int,
+	vectorIndexParams *searchparams.VectorIndexParams,
 ) ([]byte, error) {
 	var vector []float32
 	var targetVector string
@@ -793,13 +782,13 @@ func (p searchParamsPayload) Marshal(vectors []models.Vector, targetVectors []st
 		}
 	}
 
-	par := searchParametersPayload{vector, targetVector, distance, limit, filter, keywordRanking, sort, cursor, groupBy, addP, vectors, targetVectors, targetCombination, properties}
+	par := searchParametersPayload{vector, targetVector, distance, limit, filter, keywordRanking, sort, cursor, groupBy, addP, vectors, targetVectors, targetCombination, properties, hnswEf, vectorIndexParams}
 	return json.Marshal(par)
 }
 
 func (p searchParamsPayload) Unmarshal(in []byte) ([]models.Vector, []string, float32, int,
 	*filters.LocalFilter, *searchparams.KeywordRanking, []filters.Sort,
-	*filters.Cursor, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, error,
+	*filters.Cursor, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *int, *searchparams.VectorIndexParams, error,
 ) {
 	var par searchParametersPayload
 	err := json.Unmarshal(in, &par)
@@ -810,7 +799,7 @@ func (p searchParamsPayload) Unmarshal(in []byte) ([]models.Vector, []string, fl
 	}
 
 	return par.SearchVectors, par.TargetVectors, par.Distance, par.Limit,
-		par.Filters, par.KeywordRanking, par.Sort, par.Cursor, par.GroupBy, par.Additional, par.TargetCombination, par.Properties, err
+		par.Filters, par.KeywordRanking, par.Sort, par.Cursor, par.GroupBy, par.Additional, par.TargetCombination, par.Properties, par.HNSWEF, par.VectorIndexParams, err
 }
 
 func (p searchParamsPayload) MIME() string {
@@ -1228,69 +1217,6 @@ func (p getShardStatusResultsPayload) SetContentTypeHeader(w http.ResponseWriter
 }
 
 func (p getShardStatusResultsPayload) CheckContentTypeHeader(r *http.Response) (string, bool) {
-	ct := r.Header.Get("content-type")
-	return ct, ct == p.MIME()
-}
-
-type updateShardStatusParamsPayload struct{}
-
-func (p updateShardStatusParamsPayload) Marshal(targetStatus string) ([]byte, error) {
-	type params struct {
-		TargetStatus string `json:"targetStatus"`
-	}
-
-	par := params{targetStatus}
-	return json.Marshal(par)
-}
-
-func (p updateShardStatusParamsPayload) Unmarshal(in []byte) (string, error) {
-	type updateShardStatusParametersPayload struct {
-		TargetStatus string `json:"targetStatus"`
-	}
-	var par updateShardStatusParametersPayload
-	err := json.Unmarshal(in, &par)
-	return par.TargetStatus, err
-}
-
-func (p updateShardStatusParamsPayload) MIME() string {
-	return "vnd.weaviate.updateshardstatusparams+json"
-}
-
-func (p updateShardStatusParamsPayload) CheckContentTypeHeaderReq(r *http.Request) (string, bool) {
-	ct := r.Header.Get("content-type")
-	return ct, ct == p.MIME()
-}
-
-func (p updateShardStatusParamsPayload) SetContentTypeHeaderReq(r *http.Request) {
-	r.Header.Set("content-type", p.MIME())
-}
-
-type updateShardsStatusResultsPayload struct{}
-
-func (p updateShardsStatusResultsPayload) MIME() string {
-	return "application/vnd.weaviate.updateshardstatusresults+octet-stream"
-}
-
-func (p updateShardsStatusResultsPayload) SetContentTypeHeader(w http.ResponseWriter) {
-	w.Header().Set("content-type", p.MIME())
-}
-
-func (p updateShardsStatusResultsPayload) CheckContentTypeHeader(r *http.Response) (string, bool) {
-	ct := r.Header.Get("content-type")
-	return ct, ct == p.MIME()
-}
-
-type shardFilesPayload struct{}
-
-func (p shardFilesPayload) MIME() string {
-	return "application/vnd.weaviate.indexfiles+octet-stream"
-}
-
-func (p shardFilesPayload) SetContentTypeHeaderReq(r *http.Request) {
-	r.Header.Set("content-type", p.MIME())
-}
-
-func (p shardFilesPayload) CheckContentTypeHeaderReq(r *http.Request) (string, bool) {
 	ct := r.Header.Get("content-type")
 	return ct, ct == p.MIME()
 }

@@ -67,6 +67,12 @@ func NewParser(cs clusterState, vCfg VectorConfigParser, v validator, modules mo
 }
 
 func (p *Parser) ParseClass(class *models.Class) error {
+	return p.parseClassWithNodeCount(class, p.clusterState.NodeCount())
+}
+
+// parseClassWithNodeCount parses class, defaulting an omitted desiredCount to
+// nodeCount, or to DEFAULT_SHARDING_COUNT where that is positive.
+func (p *Parser) parseClassWithNodeCount(class *models.Class, nodeCount int) error {
 	if class == nil {
 		return fmt.Errorf("class cannot be nil")
 	}
@@ -75,7 +81,7 @@ func (p *Parser) ParseClass(class *models.Class) error {
 		return fmt.Errorf("parse class name: %w", fmt.Errorf("class name `raft` is reserved"))
 	}
 
-	if err := p.parseShardingConfig(class); err != nil {
+	if err := p.parseShardingConfig(class, nodeCount); err != nil {
 		return fmt.Errorf("parse sharding config: %w", err)
 	}
 
@@ -190,14 +196,13 @@ func (p *Parser) parseVectorIndexConfig(class *models.Class) error {
 	return nil
 }
 
-func (p *Parser) parseShardingConfig(class *models.Class) (err error) {
+func (p *Parser) parseShardingConfig(class *models.Class, nodeCount int) (err error) {
 	// multiTenancyConfig and shardingConfig are mutually exclusive
 	cfg := shardingConfig.Config{} // cfg is empty in case of MT
 	if !schema.MultiTenancyEnabled(class) {
 		// Override nodeCount with the configured default. This runs before RAFT
 		// proposal, so the resolved desiredCount is committed to the log and
 		// all nodes see the same value regardless of their local config.
-		nodeCount := p.clusterState.NodeCount()
 		if p.defaultShardingCount != nil {
 			if override := p.defaultShardingCount.Get(); override > 0 {
 				nodeCount = override
@@ -262,9 +267,9 @@ func (p *Parser) parseGivenVectorIndexConfig(vectorIndexType string,
 			vectorIndexType)
 	}
 
-	if vectorIndexType != vectorindex.VectorIndexTypeHNSW && isMultiVector {
+	if isMultiVector && vectorIndexType != vectorindex.VectorIndexTypeHNSW && vectorIndexType != vectorindex.VectorIndexTypeHFresh {
 		return nil, errors.Errorf(
-			"parse vector index config: multi vector index is not supported for vector index type: %q, only supported type is hnsw",
+			"parse vector index config: multi vector index is not supported for vector index type: %q, supported types are hnsw and hfresh",
 			vectorIndexType)
 	}
 
@@ -286,10 +291,7 @@ func (p *Parser) ParseClassUpdate(class, update *models.Class) (*models.Class, e
 	}
 
 	// Raft apply must stay deterministic across versions, so the changed settings are not validated here.
-	allowed, err := mutableSettingsChanges(p.modules, class, update, func(string, string) error { return nil })
-	if err != nil {
-		return nil, err
-	}
+	allowed := mutableSettingsChanges(p.modules, class, update)
 	if err := validateImmutableFields(class, update, p.modules, allowed); err != nil {
 		return nil, err
 	}
@@ -613,8 +615,7 @@ func (p *Parser) validateNamedVectorConfigsParityAndImmutables(initial, updated 
 
 		// immutable vector type
 		if initialCfg.VectorIndexType != updatedCfg.VectorIndexType {
-			return fmt.Errorf("vector index type of vector %q is immutable: attempted change from %q to %q",
-				vecName, initialCfg.VectorIndexType, updatedCfg.VectorIndexType)
+			return errVectorIndexTypeImmutable(vecName, initialCfg.VectorIndexType, updatedCfg.VectorIndexType)
 		}
 
 		// immutable vectorizer
@@ -685,4 +686,8 @@ func validateShardingConfig(current, update *models.Class, mtEnabled bool) error
 			second.VirtualPerPhysical)
 	}
 	return nil
+}
+
+func errVectorIndexTypeImmutable(vector, from, to string) error {
+	return fmt.Errorf("vector index type of vector %q is immutable: attempted change from %q to %q", vector, from, to)
 }

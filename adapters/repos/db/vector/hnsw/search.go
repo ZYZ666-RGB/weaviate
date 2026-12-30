@@ -31,7 +31,9 @@ import (
 	"github.com/weaviate/weaviate/entities/concurrency"
 	"github.com/weaviate/weaviate/entities/dto"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
+	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 	"github.com/weaviate/weaviate/usecases/floatcomp"
 )
 
@@ -44,7 +46,44 @@ const (
 	PATHSEER
 )
 
-func (h *hnsw) searchTimeEF(k int) int {
+// String returns the strategy's config name; rre is internal only.
+func (s FilterStrategy) String() string {
+	switch s {
+	case SWEEPING:
+		return searchparams.FilterStrategySweeping
+	case ACORN:
+		return searchparams.FilterStrategyAcorn
+	case RRE:
+		return "rre"
+	case PATHSEER:
+		return searchparams.FilterStrategyPathseer
+	default:
+		return "unknown"
+	}
+}
+
+// effectiveFilterStrategy returns the requested strategy, else the configured one (also for names this node does not know).
+// Callers apply the ACORN fallback.
+func (h *hnsw) effectiveFilterStrategy(params *searchparams.VectorIndexParams) FilterStrategy {
+	switch params.FilterStrategyOrEmpty() {
+	case searchparams.FilterStrategySweeping:
+		return SWEEPING
+	case searchparams.FilterStrategyAcorn:
+		return ACORN
+	case searchparams.FilterStrategyPathseer:
+		return PATHSEER
+	default:
+		return FilterStrategy(h.configuredFilterStrategy.Load())
+	}
+}
+
+// searchTimeEF returns the beam width for k results: the request's ef if set,
+// else the configured one, never below k.
+func (h *hnsw) searchTimeEF(k int, params *searchparams.VectorIndexParams) int {
+	if reqEF := params.EFOrZero(); reqEF > 0 {
+		return max(reqEF, k)
+	}
+
 	// load atomically, so we can get away with concurrent updates of the
 	// userconfig without having to set a lock each time we try to read - which
 	// can be so common that it would cause considerable overhead
@@ -57,6 +96,58 @@ func (h *hnsw) searchTimeEF(k int) int {
 		ef = k
 	}
 
+	return ef
+}
+
+// effectiveSearchEF is the candidate-list size for this query.
+// A search-time ef (see searchparams.WithHNSWSearch) overrides the index
+// configuration, including dynamic ef. It is raised to at least k so the
+// result list is not truncated, matching searchTimeEF.
+func (h *hnsw) effectiveSearchEF(ctx context.Context, k int) int {
+	ef, ok := searchparams.HNSWSearchEF(ctx)
+	if !ok {
+		// Keep the configured/dynamic ef on the default path. Bounding by
+		// cacheSize() can shrink ef after a restart before the vector cache
+		// is fully populated, which changes recall (see
+		// Test_CompressCenteredRQ1SurvivesRestart).
+		helpers.AnnotateSlowQueryLog(ctx, "hnsw_ef", h.searchTimeEF(k))
+		return h.searchTimeEF(k)
+	}
+	if ef < k {
+		ef = k
+	}
+	ef = h.boundSearchEF(ef)
+	helpers.AnnotateSlowQueryLog(ctx, "hnsw_ef", ef)
+	return ef
+}
+
+// searchableNodeCount is the number of vectors the index can return.
+// The node slice grows ahead of the inserts, so its length is not the
+// searchable set. A candidate queue larger than the vector count cannot
+// return more neighbors.
+func (h *hnsw) searchableNodeCount() int {
+	n := h.cacheSize()
+	if n <= 0 {
+		return 0
+	}
+	if n > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(n)
+}
+
+// boundSearchEF limits ef to the searchable graph. An empty graph is left
+// unchanged so callers that never allocate (an empty knn search) keep the
+// requested value. A non-empty graph never allocates a candidate queue larger
+// than its node set.
+func (h *hnsw) boundSearchEF(ef int) int {
+	if ef < 1 {
+		return 1
+	}
+	n := h.searchableNodeCount()
+	if n > 0 && ef > n {
+		return n
+	}
 	return ef
 }
 
@@ -80,34 +171,55 @@ func (h *hnsw) autoEfFromK(k int) int {
 
 func (h *hnsw) SearchByVector(ctx context.Context, vector []float32,
 	k int, allowList helpers.AllowList,
+	params *searchparams.VectorIndexParams,
 ) ([]uint64, []float32, error) {
 	h.compressActionLock.RLock()
 	defer h.compressActionLock.RUnlock()
 
 	vector = h.normalizeVec(vector)
+	ef := h.searchTimeEF(k, params)
+	// annotate only overrides: boxing into any allocates
+	requested := params.EFOrZero()
+  if requested == 0 { ef = h.effectiveSearchEF(ctx, k) }
+	if requested > 0 {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_ef_requested", requested)
+	}
+	if fs := params.FilterStrategyOrEmpty(); fs != "" {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_filter_strategy_requested", fs)
+	}
 	flatSearchCutoff := int(atomic.LoadInt64(&h.flatSearchCutoff))
 	if allowList != nil && !h.forbidFlat && allowList.Len() < flatSearchCutoff {
+		// brute force has no beam to report; ef only caps compressed rescoring
 		helpers.AnnotateSlowQueryLog(ctx, "hnsw_flat_search", true)
-		return h.flatSearch(ctx, vector, k, h.searchTimeEF(k), allowList)
+		return h.flatSearch(ctx, vector, k, ef, allowList)
 	}
 	helpers.AnnotateSlowQueryLog(ctx, "hnsw_flat_search", false)
-	return h.knnSearchByVector(ctx, vector, k, h.searchTimeEF(k), allowList)
+	if requested > 0 {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_ef_effective", ef)
+	}
+	return h.knnSearchByVector(ctx, vector, k, ef, allowList, params)
 }
 
-func (h *hnsw) SearchByMultiVector(ctx context.Context, vectors [][]float32, k int, allowList helpers.AllowList) ([]uint64, []float32, error) {
+func (h *hnsw) SearchByMultiVector(ctx context.Context, vectors [][]float32, k int, allowList helpers.AllowList, params *searchparams.VectorIndexParams) ([]uint64, []float32, error) {
 	if !h.multivector.Load() {
 		return nil, nil, errors.New("multivector search is not enabled")
 	}
 
 	if h.muvera.Load() {
-		// this happens only if hnsw is empty so we need to initialize muvera encoder
+		if len(vectors) == 0 {
+			return nil, nil, fmt.Errorf("multi vector array is empty")
+		}
+		// the first insert fixes the dimensionality, a query must not initialize the encoder in its place
+		if h.isEmpty() {
+			return []uint64{}, []float32{}, nil
+		}
 		if err := h.initMuveraEncoder(vectors); err != nil {
 			return nil, nil, err
 		}
 
 		muvera_query := h.muveraEncoder.EncodeQuery(vectors)
 		overfetch := 2
-		docIDs, _, err := h.SearchByVector(ctx, muvera_query, overfetch*k, allowList)
+		docIDs, _, err := h.SearchByVector(ctx, muvera_query, overfetch*k, allowList, params)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -131,7 +243,7 @@ func (h *hnsw) SearchByMultiVector(ctx context.Context, vectors [][]float32, k i
 		return h.flatMultiSearch(ctx, vectors, k, allowList)
 	}
 	helpers.AnnotateSlowQueryLog(ctx, "hnsw_flat_search", false)
-	return h.knnSearchByMultiVector(ctx, vectors, k, allowList)
+	return h.knnSearchByMultiVector(ctx, vectors, k, allowList, params)
 }
 
 // SearchByVectorDistance wraps SearchByVector, and calls it recursively until
@@ -146,9 +258,12 @@ func (h *hnsw) SearchByMultiVector(ctx context.Context, vectors [][]float32, k i
 func (h *hnsw) SearchByVectorDistance(ctx context.Context, vector []float32,
 	targetDistance float32, maxLimit int64,
 	allowList helpers.AllowList,
+	params *searchparams.VectorIndexParams,
 ) ([]uint64, []float32, error) {
 	return searchByVectorDistance(ctx, vector, targetDistance, maxLimit, allowList,
-		h.SearchByVector, h.logger)
+		func(ctx context.Context, vec []float32, k int, allow helpers.AllowList) ([]uint64, []float32, error) {
+			return h.SearchByVector(ctx, vec, k, allow, params)
+		}, h.logger)
 }
 
 // SearchByMultiVectorDistance wraps SearchByMultiVector, and calls it recursively until
@@ -163,17 +278,37 @@ func (h *hnsw) SearchByVectorDistance(ctx context.Context, vector []float32,
 func (h *hnsw) SearchByMultiVectorDistance(ctx context.Context, vector [][]float32,
 	targetDistance float32, maxLimit int64,
 	allowList helpers.AllowList,
+	params *searchparams.VectorIndexParams,
 ) ([]uint64, []float32, error) {
 	return searchByVectorDistance(ctx, vector, targetDistance, maxLimit, allowList,
-		h.SearchByMultiVector, h.logger)
+		func(ctx context.Context, vec [][]float32, k int, allow helpers.AllowList) ([]uint64, []float32, error) {
+			return h.SearchByMultiVector(ctx, vec, k, allow, params)
+		}, h.logger)
 }
 
-func (h *hnsw) initMuveraEncoder(vectors [][]float32) error {
-	if len(vectors) == 0 {
-		return fmt.Errorf("multi vector array is empty")
+// initMuveraEncoder initializes the encoder from the first token on first use, then rejects
+// tokens it cannot encode: a shorter one would panic, a longer one would be silently truncated.
+func (h *hnsw) initMuveraEncoder(multiVectors ...[][]float32) error {
+	// checked before the once, a rejected batch must not fix the dimensions of an empty index
+	dims := 0
+	for _, vectors := range multiVectors {
+		if len(vectors) == 0 || len(vectors[0]) == 0 {
+			return fmt.Errorf("multi vector array is empty")
+		}
+		if dims == 0 {
+			dims = len(vectors[0])
+		}
+		for i := range vectors {
+			if len(vectors[i]) != dims {
+				return errors.Wrapf(common.ErrWrongDimensions, "multi vector has a vector with length %v at position %v. "+
+					"Other vectors of the batch have length %v", len(vectors[i]), i, dims)
+			}
+		}
 	}
 	h.trackMuveraOnce.Do(func() {
-		h.muveraEncoder.InitEncoder(len(vectors[0]))
+		if h.muveraInitErr = h.muveraEncoder.InitEncoder(len(multiVectors[0][0])); h.muveraInitErr != nil {
+			return
+		}
 		h.Lock()
 		if err := h.muveraEncoder.PersistMuvera(h.commitLog); err != nil {
 			h.Unlock()
@@ -182,16 +317,46 @@ func (h *hnsw) initMuveraEncoder(vectors [][]float32) error {
 		}
 		h.Unlock()
 	})
+	if h.muveraInitErr != nil {
+		return h.muveraInitErr
+	}
+	if existing := h.muveraEncoder.Dimensions(); existing != dims {
+		return errors.Wrapf(common.ErrWrongDimensions, "multi vector has vectors with length %v. "+
+			"Existing nodes have vectors with length %v", dims, existing)
+	}
 	return nil
 }
 
-func (h *hnsw) shouldRescore() bool {
-	if h.compressed.Load() {
-		if (h.sqConfig.Enabled && h.sqConfig.RescoreLimit == 0) || (h.rqConfig.Enabled && h.rqConfig.RescoreLimit == 0) {
-			return false
-		}
+// rescorePolicy resolves the rescore settings of the current config. The
+// caller holds compressActionLock (every search entry point takes its read
+// lock), which UpdateUserConfig holds while it swaps the configs.
+func (h *hnsw) rescorePolicy() ent.RescorePolicy {
+	return resolveRescorePolicy(h.pqConfig, h.bqConfig, h.sqConfig, h.rqConfig)
+}
+
+// resolveRescorePolicy picks the quantizer compress() picks, in the same
+// precedence order, and resolves its automatic values. A compressed index
+// whose config no longer names a quantizer keeps every candidate, as it
+// always has.
+func resolveRescorePolicy(pq ent.PQConfig, bq ent.BQConfig, sq ent.SQConfig, rq ent.RQConfig) ent.RescorePolicy {
+	switch {
+	case rq.Enabled && rq.Centering:
+		return rq.RescorePolicy()
+	case pq.Enabled:
+		return pq.RescorePolicy()
+	case sq.Enabled:
+		return sq.RescorePolicy()
+	case bq.Enabled:
+		return bq.RescorePolicy()
+	case rq.Enabled:
+		return rq.RescorePolicy()
+	default:
+		return ent.RescorePolicy{Limit: math.MaxInt, Factor: 1}
 	}
-	return h.compressed.Load() && !h.doNotRescore
+}
+
+func (h *hnsw) shouldRescore() bool {
+	return h.compressed.Load() && !h.doNotRescore && h.rescorePolicy().Limit != ent.RescoreLimitDisabled
 }
 
 func (h *hnsw) cacheSize() int64 {
@@ -204,8 +369,10 @@ func (h *hnsw) cacheSize() int64 {
 	return size
 }
 
-func (h *hnsw) acornEnabled(allowList helpers.AllowList) bool {
-	if allowList == nil || FilterStrategy(h.configuredFilterStrategy.Load()) != ACORN {
+// acornEnabled reports whether a filtered search with strategy uses ACORN,
+// which also needs a selective enough filter.
+func (h *hnsw) acornEnabled(allowList helpers.AllowList, strategy FilterStrategy) bool {
+	if allowList == nil || strategy != ACORN {
 		return false
 	}
 
@@ -218,8 +385,8 @@ func (h *hnsw) acornEnabled(allowList helpers.AllowList) bool {
 	return true
 }
 
-func (h *hnsw) pathseerEnabled(allowList helpers.AllowList) bool {
-	return allowList != nil && FilterStrategy(h.configuredFilterStrategy.Load()) == PATHSEER
+func (h *hnsw) pathseerEnabled(allowList helpers.AllowList, strategy FilterStrategy) bool {
+	return allowList != nil && strategy == PATHSEER
 }
 
 func (h *hnsw) searchLayerByVectorWithDistancer(ctx context.Context,
@@ -228,13 +395,12 @@ func (h *hnsw) searchLayerByVectorWithDistancer(ctx context.Context,
 	allowList helpers.AllowList, compressorDistancer compressionhelpers.CompressorDistancer,
 ) (*priorityqueue.Queue[any], error,
 ) {
-	// keep strategy selection consistent with knnSearchByVector: callers of
-	// this helper (KnnSearchByVectorMaxDist) previously fell back to
-	// sweeping silently when filterStrategy was pathseer
-	if h.pathseerEnabled(allowList) {
+	// inserts, geo and upper layers keep the configured strategy
+	configured := FilterStrategy(h.configuredFilterStrategy.Load())
+	if h.pathseerEnabled(allowList, configured) {
 		return h.searchLayerByVectorWithDistancerWithStrategy(ctx, queryVector, entrypoints, ef, level, allowList, compressorDistancer, PATHSEER)
 	}
-	if h.acornEnabled(allowList) {
+	if h.acornEnabled(allowList, configured) {
 		return h.searchLayerByVectorWithDistancerWithStrategy(ctx, queryVector, entrypoints, ef, level, allowList, compressorDistancer, ACORN)
 	}
 	return h.searchLayerByVectorWithDistancerWithStrategy(ctx, queryVector, entrypoints, ef, level, allowList, compressorDistancer, SWEEPING)
@@ -254,6 +420,13 @@ func (h *hnsw) searchLayerByVectorWithDistancerWithStrategy(ctx context.Context,
 	visited := h.pools.visitedLists.Borrow()
 	visitedExp := h.pools.visitedLists.Borrow()
 
+	// GetMin/GetMax allocate the candidate queues up front. Cap only a
+	// search-time override (already bounded in effectiveSearchEF). The
+	// default path keeps the configured ef so a still-warming cache after
+	// restart cannot shrink the queue and change recall.
+	if _, ok := searchparams.HNSWSearchEF(ctx); ok {
+		ef = h.boundSearchEF(ef)
+	}
 	candidates := h.pools.pqCandidates.GetMin(ef)
 	results := h.pools.pqResults.GetMax(ef)
 	var floatDistancer distancer.Distancer
@@ -361,7 +534,7 @@ func (h *hnsw) searchLayerByVectorWithDistancerWithStrategy(ctx context.Context,
 		}
 
 		candidateNode.Lock()
-		if int(candidateNode.level) < level {
+		if candidateNode.levelNoLock() < level {
 			// a node level could have been downgraded as part of a delete-reassign,
 			// but the connections pointing to it not yet cleaned up. In this case
 			// the node doesn't have any outgoing connections at this level and we
@@ -1010,8 +1183,9 @@ func (h *hnsw) entrypointDistWithRepair(ctx context.Context,
 	}
 }
 
+// params is only read for the filter strategy; ef is already resolved.
 func (h *hnsw) knnSearchByVector(ctx context.Context, searchVec []float32, k int,
-	ef int, allowList helpers.AllowList,
+	ef int, allowList helpers.AllowList, params *searchparams.VectorIndexParams,
 ) ([]uint64, []float32, error) {
 	if h.isEmpty() {
 		return nil, nil, nil
@@ -1094,8 +1268,9 @@ func (h *hnsw) knnSearchByVector(ctx context.Context, searchVec []float32, k int
 	h.shardedNodeLocks.RLock(entryPointID)
 	entryPointNode := h.nodes[entryPointID]
 	h.shardedNodeLocks.RUnlock(entryPointID)
-	useAcorn := h.acornEnabled(allowList)
-	usePathseer := h.pathseerEnabled(allowList)
+	wantStrategy := h.effectiveFilterStrategy(params)
+	useAcorn := h.acornEnabled(allowList, wantStrategy)
+	usePathseer := h.pathseerEnabled(allowList, wantStrategy)
 	isMultivec := h.multivector.Load() && !h.muvera.Load()
 	if usePathseer {
 		if entryPointNode == nil {
@@ -1151,6 +1326,10 @@ func (h *hnsw) knnSearchByVector(ctx context.Context, searchVec []float32, k int
 		}
 	} else {
 		strategy = SWEEPING
+	}
+	// the strategy that runs, after fallbacks; only for request overrides
+	if params.FilterStrategyOrEmpty() != "" {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_filter_strategy_effective", strategy.String())
 	}
 
 	if allowList != nil && (useAcorn || (usePathseer && strategy == RRE)) {
@@ -1230,28 +1409,68 @@ func (h *hnsw) knnSearchByVector(ctx context.Context, searchVec []float32, k int
 	return ids, dists, nil
 }
 
-func (h *hnsw) knnSearchByMultiVector(ctx context.Context, queryVectors [][]float32, k int, allowList helpers.AllowList) ([]uint64, []float32, error) {
+func (h *hnsw) knnSearchByMultiVector(ctx context.Context, queryVectors [][]float32, k int, allowList helpers.AllowList, params *searchparams.VectorIndexParams) ([]uint64, []float32, error) {
 	kPrime := k
 	candidateSet := make(map[uint64]struct{})
-	for _, vec := range queryVectors {
-		ids, _, err := h.knnSearchByVector(ctx, vec, kPrime, h.searchTimeEF(kPrime), allowList)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, id := range ids {
-			var docId uint64
-			if !h.compressed.Load() {
-				docId, _ = h.cache.GetKeys(id)
-			} else {
-				docId, _ = h.compressor.GetKeys(id)
+	ef := h.searchTimeEF(kPrime, params)
+  if params.EFOrZero() == 0 { ef = h.effectiveSearchEF(ctx, k) }
+	if requested := params.EFOrZero(); requested > 0 {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_ef_requested", requested)
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_ef_effective", ef)
+	}
+	if fs := params.FilterStrategyOrEmpty(); fs != "" {
+		helpers.AnnotateSlowQueryLogDistinct(ctx, "hnsw_filter_strategy_requested", fs)
+	}
+  nodes := h.searchableNodeCount()
+  for {
+    if err := ctx.Err(); err != nil {
+      return nil, nil, err
+    }
+    candidateSet = make(map[uint64]struct{})
+		saturated := false
+		for _, vec := range queryVectors {
+      ids, _, err := h.knnSearchByVector(ctx, vec, ef, ef, allowList, params)
+			if err != nil {
+				return nil, nil, err
 			}
-			candidateSet[docId] = struct{}{}
+			if len(ids) >= ef {
+				saturated = true
+			}
+			for _, id := range ids {
+				candidateSet[h.vectorNodeDocID(id)] = struct{}{}
+			}
 		}
+		if k <= 0 || len(candidateSet) >= k || !saturated {
+			break
+		}
+		if nodes > 0 && ef >= nodes {
+			break
+		}
+		next := ef * 2
+		if next <= ef {
+			break
+		}
+		if nodes > 0 && next > nodes {
+			next = nodes
+		}
+		if next <= ef {
+			break
+		}
+		ef = next
 	}
 	beforeRescore := time.Now()
 	ids, dists, err := h.computeLateInteraction(ctx, queryVectors, k, candidateSet)
 	helpers.AnnotateSlowQueryLog(ctx, "multivector_rescore_took", time.Since(beforeRescore))
 	return ids, dists, err
+}
+
+func (h *hnsw) vectorNodeDocID(id uint64) uint64 {
+	if !h.compressed.Load() {
+		docID, _ := h.cache.GetKeys(id)
+		return docID
+	}
+	docID, _ := h.compressor.GetKeys(id)
+	return docID
 }
 
 func (h *hnsw) computeLateInteraction(ctx context.Context, queryVectors [][]float32, k int, candidateSet map[uint64]struct{}) ([]uint64, []float32, error) {
@@ -1455,16 +1674,15 @@ func (h *hnsw) QueryMultiVectorDistancer(queryVector [][]float32) common.QueryVe
 	return common.QueryVectorDistancer{DistanceFunc: f}
 }
 
+// rescore re-ranks the best min(ef, max(k, rescoreLimit, ceil(k *
+// rescoreFactor))) candidates of res with their uncompressed vectors and
+// leaves the top k in res. Every candidate is one random read of the objects
+// bucket, so scaling with k rather than ef is what keeps a large ef from
+// turning the whole candidate list into disk reads.
 func (h *hnsw) rescore(ctx context.Context, res *priorityqueue.Queue[any], k int, compressorDistancer compressionhelpers.CompressorDistancer) error {
-	if h.sqConfig.Enabled && h.sqConfig.RescoreLimit >= k {
-		for res.Len() > h.sqConfig.RescoreLimit {
-			res.Pop()
-		}
-	}
-	if h.rqConfig.Enabled && h.rqConfig.RescoreLimit >= k {
-		for res.Len() > h.rqConfig.RescoreLimit {
-			res.Pop()
-		}
+	limit := h.rescorePolicy().Candidates(k)
+	for res.Len() > limit {
+		res.Pop()
 	}
 	ids := make([]uint64, res.Len())
 	i := len(ids) - 1
@@ -1516,8 +1734,7 @@ func (h *hnsw) rescore(ctx context.Context, res *priorityqueue.Queue[any], k int
 						WithField("id", h.id).
 						WithField("class", h.className).
 						WithField("shard", h.shardName).
-						WithError(err).
-						Warnf("could not rescore node %d", id)
+						Warnf("could not rescore node %d: %v", id, err)
 				}
 			}
 			return nil

@@ -751,9 +751,9 @@ func (_c *MockShardLike_CreateAsyncCheckpoint_Call) RunAndReturn(run func(contex
 	return _c
 }
 
-// CreateBackupSnapshot provides a mock function with given fields: ctx, sd, stagingRoot, gate
-func (_m *MockShardLike) CreateBackupSnapshot(ctx context.Context, sd *backup.ShardDescriptor, stagingRoot string, gate reindexGate) ([]string, error) {
-	ret := _m.Called(ctx, sd, stagingRoot, gate)
+// CreateBackupSnapshot provides a mock function with given fields: ctx, sd, shardStaging, gate
+func (_m *MockShardLike) CreateBackupSnapshot(ctx context.Context, sd *backup.ShardDescriptor, shardStaging backup.ShardStaging, gate reindexGate) ([]string, error) {
+	ret := _m.Called(ctx, sd, shardStaging, gate)
 
 	if len(ret) == 0 {
 		panic("no return value specified for CreateBackupSnapshot")
@@ -761,19 +761,19 @@ func (_m *MockShardLike) CreateBackupSnapshot(ctx context.Context, sd *backup.Sh
 
 	var r0 []string
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *backup.ShardDescriptor, string, reindexGate) ([]string, error)); ok {
-		return rf(ctx, sd, stagingRoot, gate)
+	if rf, ok := ret.Get(0).(func(context.Context, *backup.ShardDescriptor, backup.ShardStaging, reindexGate) ([]string, error)); ok {
+		return rf(ctx, sd, shardStaging, gate)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, *backup.ShardDescriptor, string, reindexGate) []string); ok {
-		r0 = rf(ctx, sd, stagingRoot, gate)
+	if rf, ok := ret.Get(0).(func(context.Context, *backup.ShardDescriptor, backup.ShardStaging, reindexGate) []string); ok {
+		r0 = rf(ctx, sd, shardStaging, gate)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]string)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, *backup.ShardDescriptor, string, reindexGate) error); ok {
-		r1 = rf(ctx, sd, stagingRoot, gate)
+	if rf, ok := ret.Get(1).(func(context.Context, *backup.ShardDescriptor, backup.ShardStaging, reindexGate) error); ok {
+		r1 = rf(ctx, sd, shardStaging, gate)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -789,15 +789,15 @@ type MockShardLike_CreateBackupSnapshot_Call struct {
 // CreateBackupSnapshot is a helper method to define mock.On call
 //   - ctx context.Context
 //   - sd *backup.ShardDescriptor
-//   - stagingRoot string
+//   - shardStaging backup.ShardStaging
 //   - gate reindexGate
-func (_e *MockShardLike_Expecter) CreateBackupSnapshot(ctx interface{}, sd interface{}, stagingRoot interface{}, gate interface{}) *MockShardLike_CreateBackupSnapshot_Call {
-	return &MockShardLike_CreateBackupSnapshot_Call{Call: _e.mock.On("CreateBackupSnapshot", ctx, sd, stagingRoot, gate)}
+func (_e *MockShardLike_Expecter) CreateBackupSnapshot(ctx interface{}, sd interface{}, shardStaging interface{}, gate interface{}) *MockShardLike_CreateBackupSnapshot_Call {
+	return &MockShardLike_CreateBackupSnapshot_Call{Call: _e.mock.On("CreateBackupSnapshot", ctx, sd, shardStaging, gate)}
 }
 
-func (_c *MockShardLike_CreateBackupSnapshot_Call) Run(run func(ctx context.Context, sd *backup.ShardDescriptor, stagingRoot string, gate reindexGate)) *MockShardLike_CreateBackupSnapshot_Call {
+func (_c *MockShardLike_CreateBackupSnapshot_Call) Run(run func(ctx context.Context, sd *backup.ShardDescriptor, shardStaging backup.ShardStaging, gate reindexGate)) *MockShardLike_CreateBackupSnapshot_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*backup.ShardDescriptor), args[2].(string), args[3].(reindexGate))
+		run(args[0].(context.Context), args[1].(*backup.ShardDescriptor), args[2].(backup.ShardStaging), args[3].(reindexGate))
 	})
 	return _c
 }
@@ -807,7 +807,7 @@ func (_c *MockShardLike_CreateBackupSnapshot_Call) Return(_a0 []string, _a1 erro
 	return _c
 }
 
-func (_c *MockShardLike_CreateBackupSnapshot_Call) RunAndReturn(run func(context.Context, *backup.ShardDescriptor, string, reindexGate) ([]string, error)) *MockShardLike_CreateBackupSnapshot_Call {
+func (_c *MockShardLike_CreateBackupSnapshot_Call) RunAndReturn(run func(context.Context, *backup.ShardDescriptor, backup.ShardStaging, reindexGate) ([]string, error)) *MockShardLike_CreateBackupSnapshot_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1824,17 +1824,17 @@ func (_c *MockShardLike_GetStatusReason_Call) RunAndReturn(run func() string) *M
 	return _c
 }
 
-// HaltForTransfer provides a mock function with given fields: ctx, offloading, inactivityTimeout
-func (_m *MockShardLike) HaltForTransfer(ctx context.Context, offloading bool, inactivityTimeout time.Duration) error {
-	ret := _m.Called(ctx, offloading, inactivityTimeout)
+// HaltForTransfer provides a mock function with given fields: ctx, offloading
+func (_m *MockShardLike) HaltForTransfer(ctx context.Context, offloading bool) error {
+	ret := _m.Called(ctx, offloading)
 
 	if len(ret) == 0 {
 		panic("no return value specified for HaltForTransfer")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, bool, time.Duration) error); ok {
-		r0 = rf(ctx, offloading, inactivityTimeout)
+	if rf, ok := ret.Get(0).(func(context.Context, bool) error); ok {
+		r0 = rf(ctx, offloading)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -1850,14 +1850,13 @@ type MockShardLike_HaltForTransfer_Call struct {
 // HaltForTransfer is a helper method to define mock.On call
 //   - ctx context.Context
 //   - offloading bool
-//   - inactivityTimeout time.Duration
-func (_e *MockShardLike_Expecter) HaltForTransfer(ctx interface{}, offloading interface{}, inactivityTimeout interface{}) *MockShardLike_HaltForTransfer_Call {
-	return &MockShardLike_HaltForTransfer_Call{Call: _e.mock.On("HaltForTransfer", ctx, offloading, inactivityTimeout)}
+func (_e *MockShardLike_Expecter) HaltForTransfer(ctx interface{}, offloading interface{}) *MockShardLike_HaltForTransfer_Call {
+	return &MockShardLike_HaltForTransfer_Call{Call: _e.mock.On("HaltForTransfer", ctx, offloading)}
 }
 
-func (_c *MockShardLike_HaltForTransfer_Call) Run(run func(ctx context.Context, offloading bool, inactivityTimeout time.Duration)) *MockShardLike_HaltForTransfer_Call {
+func (_c *MockShardLike_HaltForTransfer_Call) Run(run func(ctx context.Context, offloading bool)) *MockShardLike_HaltForTransfer_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(bool), args[2].(time.Duration))
+		run(args[0].(context.Context), args[1].(bool))
 	})
 	return _c
 }
@@ -1867,7 +1866,7 @@ func (_c *MockShardLike_HaltForTransfer_Call) Return(_a0 error) *MockShardLike_H
 	return _c
 }
 
-func (_c *MockShardLike_HaltForTransfer_Call) RunAndReturn(run func(context.Context, bool, time.Duration) error) *MockShardLike_HaltForTransfer_Call {
+func (_c *MockShardLike_HaltForTransfer_Call) RunAndReturn(run func(context.Context, bool) error) *MockShardLike_HaltForTransfer_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2137,97 +2136,6 @@ func (_c *MockShardLike_ListBackupFiles_Call) Return(_a0 []string, _a1 error) *M
 
 func (_c *MockShardLike_ListBackupFiles_Call) RunAndReturn(run func(context.Context, *backup.ShardDescriptor) ([]string, error)) *MockShardLike_ListBackupFiles_Call {
 	_c.Call.Return(run)
-	return _c
-}
-
-// ListReplicaSnapshotFiles provides a mock function with given fields: ctx, stagingRoot
-func (_m *MockShardLike) ListReplicaSnapshotFiles(ctx context.Context, stagingRoot string) ([]string, error) {
-	ret := _m.Called(ctx, stagingRoot)
-
-	if len(ret) == 0 {
-		panic("no return value specified for ListReplicaSnapshotFiles")
-	}
-
-	var r0 []string
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) ([]string, error)); ok {
-		return rf(ctx, stagingRoot)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, string) []string); ok {
-		r0 = rf(ctx, stagingRoot)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]string)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = rf(ctx, stagingRoot)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockShardLike_ListReplicaSnapshotFiles_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListReplicaSnapshotFiles'
-type MockShardLike_ListReplicaSnapshotFiles_Call struct {
-	*mock.Call
-}
-
-// ListReplicaSnapshotFiles is a helper method to define mock.On call
-//   - ctx context.Context
-//   - stagingRoot string
-func (_e *MockShardLike_Expecter) ListReplicaSnapshotFiles(ctx interface{}, stagingRoot interface{}) *MockShardLike_ListReplicaSnapshotFiles_Call {
-	return &MockShardLike_ListReplicaSnapshotFiles_Call{Call: _e.mock.On("ListReplicaSnapshotFiles", ctx, stagingRoot)}
-}
-
-func (_c *MockShardLike_ListReplicaSnapshotFiles_Call) Run(run func(ctx context.Context, stagingRoot string)) *MockShardLike_ListReplicaSnapshotFiles_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_ListReplicaSnapshotFiles_Call) Return(_a0 []string, _a1 error) *MockShardLike_ListReplicaSnapshotFiles_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockShardLike_ListReplicaSnapshotFiles_Call) RunAndReturn(run func(context.Context, string) ([]string, error)) *MockShardLike_ListReplicaSnapshotFiles_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// MayResetTransferInactivityTimer provides a mock function with no fields
-func (_m *MockShardLike) MayResetTransferInactivityTimer() {
-	_m.Called()
-}
-
-// MockShardLike_MayResetTransferInactivityTimer_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'MayResetTransferInactivityTimer'
-type MockShardLike_MayResetTransferInactivityTimer_Call struct {
-	*mock.Call
-}
-
-// MayResetTransferInactivityTimer is a helper method to define mock.On call
-func (_e *MockShardLike_Expecter) MayResetTransferInactivityTimer() *MockShardLike_MayResetTransferInactivityTimer_Call {
-	return &MockShardLike_MayResetTransferInactivityTimer_Call{Call: _e.mock.On("MayResetTransferInactivityTimer")}
-}
-
-func (_c *MockShardLike_MayResetTransferInactivityTimer_Call) Run(run func()) *MockShardLike_MayResetTransferInactivityTimer_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run()
-	})
-	return _c
-}
-
-func (_c *MockShardLike_MayResetTransferInactivityTimer_Call) Return() *MockShardLike_MayResetTransferInactivityTimer_Call {
-	_c.Call.Return()
-	return _c
-}
-
-func (_c *MockShardLike_MayResetTransferInactivityTimer_Call) RunAndReturn(run func()) *MockShardLike_MayResetTransferInactivityTimer_Call {
-	_c.Run(run)
 	return _c
 }
 
@@ -2750,67 +2658,6 @@ func (_c *MockShardLike_ObjectDigests_Call) RunAndReturn(run func(context.Contex
 	return _c
 }
 
-// ObjectDigestsInRange provides a mock function with given fields: ctx, initialUUID, finalUUID, limit
-func (_m *MockShardLike) ObjectDigestsInRange(ctx context.Context, initialUUID strfmt.UUID, finalUUID strfmt.UUID, limit int) ([]types.RepairDigest, error) {
-	ret := _m.Called(ctx, initialUUID, finalUUID, limit)
-
-	if len(ret) == 0 {
-		panic("no return value specified for ObjectDigestsInRange")
-	}
-
-	var r0 []types.RepairDigest
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, strfmt.UUID, strfmt.UUID, int) ([]types.RepairDigest, error)); ok {
-		return rf(ctx, initialUUID, finalUUID, limit)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, strfmt.UUID, strfmt.UUID, int) []types.RepairDigest); ok {
-		r0 = rf(ctx, initialUUID, finalUUID, limit)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]types.RepairDigest)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, strfmt.UUID, strfmt.UUID, int) error); ok {
-		r1 = rf(ctx, initialUUID, finalUUID, limit)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockShardLike_ObjectDigestsInRange_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ObjectDigestsInRange'
-type MockShardLike_ObjectDigestsInRange_Call struct {
-	*mock.Call
-}
-
-// ObjectDigestsInRange is a helper method to define mock.On call
-//   - ctx context.Context
-//   - initialUUID strfmt.UUID
-//   - finalUUID strfmt.UUID
-//   - limit int
-func (_e *MockShardLike_Expecter) ObjectDigestsInRange(ctx interface{}, initialUUID interface{}, finalUUID interface{}, limit interface{}) *MockShardLike_ObjectDigestsInRange_Call {
-	return &MockShardLike_ObjectDigestsInRange_Call{Call: _e.mock.On("ObjectDigestsInRange", ctx, initialUUID, finalUUID, limit)}
-}
-
-func (_c *MockShardLike_ObjectDigestsInRange_Call) Run(run func(ctx context.Context, initialUUID strfmt.UUID, finalUUID strfmt.UUID, limit int)) *MockShardLike_ObjectDigestsInRange_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(strfmt.UUID), args[2].(strfmt.UUID), args[3].(int))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_ObjectDigestsInRange_Call) Return(objs []types.RepairDigest, err error) *MockShardLike_ObjectDigestsInRange_Call {
-	_c.Call.Return(objs, err)
-	return _c
-}
-
-func (_c *MockShardLike_ObjectDigestsInRange_Call) RunAndReturn(run func(context.Context, strfmt.UUID, strfmt.UUID, int) ([]types.RepairDigest, error)) *MockShardLike_ObjectDigestsInRange_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // ObjectList provides a mock function with given fields: ctx, limit, sort, cursor, _a4, className
 func (_m *MockShardLike) ObjectList(ctx context.Context, limit int, sort []filters.Sort, cursor *filters.Cursor, _a4 additional.Properties, className schema.ClassName) ([]*storobj.Object, error) {
 	ret := _m.Called(ctx, limit, sort, cursor, _a4, className)
@@ -2948,9 +2795,9 @@ func (_c *MockShardLike_ObjectSearch_Call) RunAndReturn(run func(context.Context
 	return _c
 }
 
-// ObjectVectorSearch provides a mock function with given fields: ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties
-func (_m *MockShardLike) ObjectVectorSearch(ctx context.Context, searchVectors []models.Vector, targetVectors []string, targetDist float32, limit int, _a5 *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, _a8 additional.Properties, targetCombination *dto.TargetCombination, properties []string) ([]*storobj.Object, []float32, error) {
-	ret := _m.Called(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)
+// ObjectVectorSearch provides a mock function with given fields: ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams
+func (_m *MockShardLike) ObjectVectorSearch(ctx context.Context, searchVectors []models.Vector, targetVectors []string, targetDist float32, limit int, _a5 *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, _a8 additional.Properties, targetCombination *dto.TargetCombination, properties []string, vectorIndexParams *searchparams.VectorIndexParams) ([]*storobj.Object, []float32, error) {
+	ret := _m.Called(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ObjectVectorSearch")
@@ -2959,27 +2806,27 @@ func (_m *MockShardLike) ObjectVectorSearch(ctx context.Context, searchVectors [
 	var r0 []*storobj.Object
 	var r1 []float32
 	var r2 error
-	if rf, ok := ret.Get(0).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string) ([]*storobj.Object, []float32, error)); ok {
-		return rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)
+	if rf, ok := ret.Get(0).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *searchparams.VectorIndexParams) ([]*storobj.Object, []float32, error)); ok {
+		return rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string) []*storobj.Object); ok {
-		r0 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)
+	if rf, ok := ret.Get(0).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *searchparams.VectorIndexParams) []*storobj.Object); ok {
+		r0 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*storobj.Object)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string) []float32); ok {
-		r1 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)
+	if rf, ok := ret.Get(1).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *searchparams.VectorIndexParams) []float32); ok {
+		r1 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)
 	} else {
 		if ret.Get(1) != nil {
 			r1 = ret.Get(1).([]float32)
 		}
 	}
 
-	if rf, ok := ret.Get(2).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string) error); ok {
-		r2 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)
+	if rf, ok := ret.Get(2).(func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *searchparams.VectorIndexParams) error); ok {
+		r2 = rf(ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)
 	} else {
 		r2 = ret.Error(2)
 	}
@@ -3004,13 +2851,14 @@ type MockShardLike_ObjectVectorSearch_Call struct {
 //   - _a8 additional.Properties
 //   - targetCombination *dto.TargetCombination
 //   - properties []string
-func (_e *MockShardLike_Expecter) ObjectVectorSearch(ctx interface{}, searchVectors interface{}, targetVectors interface{}, targetDist interface{}, limit interface{}, _a5 interface{}, sort interface{}, groupBy interface{}, _a8 interface{}, targetCombination interface{}, properties interface{}) *MockShardLike_ObjectVectorSearch_Call {
-	return &MockShardLike_ObjectVectorSearch_Call{Call: _e.mock.On("ObjectVectorSearch", ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties)}
+//   - vectorIndexParams *searchparams.VectorIndexParams
+func (_e *MockShardLike_Expecter) ObjectVectorSearch(ctx interface{}, searchVectors interface{}, targetVectors interface{}, targetDist interface{}, limit interface{}, _a5 interface{}, sort interface{}, groupBy interface{}, _a8 interface{}, targetCombination interface{}, properties interface{}, vectorIndexParams interface{}) *MockShardLike_ObjectVectorSearch_Call {
+	return &MockShardLike_ObjectVectorSearch_Call{Call: _e.mock.On("ObjectVectorSearch", ctx, searchVectors, targetVectors, targetDist, limit, _a5, sort, groupBy, _a8, targetCombination, properties, vectorIndexParams)}
 }
 
-func (_c *MockShardLike_ObjectVectorSearch_Call) Run(run func(ctx context.Context, searchVectors []models.Vector, targetVectors []string, targetDist float32, limit int, _a5 *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, _a8 additional.Properties, targetCombination *dto.TargetCombination, properties []string)) *MockShardLike_ObjectVectorSearch_Call {
+func (_c *MockShardLike_ObjectVectorSearch_Call) Run(run func(ctx context.Context, searchVectors []models.Vector, targetVectors []string, targetDist float32, limit int, _a5 *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, _a8 additional.Properties, targetCombination *dto.TargetCombination, properties []string, vectorIndexParams *searchparams.VectorIndexParams)) *MockShardLike_ObjectVectorSearch_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].([]models.Vector), args[2].([]string), args[3].(float32), args[4].(int), args[5].(*filters.LocalFilter), args[6].([]filters.Sort), args[7].(*searchparams.GroupBy), args[8].(additional.Properties), args[9].(*dto.TargetCombination), args[10].([]string))
+		run(args[0].(context.Context), args[1].([]models.Vector), args[2].([]string), args[3].(float32), args[4].(int), args[5].(*filters.LocalFilter), args[6].([]filters.Sort), args[7].(*searchparams.GroupBy), args[8].(additional.Properties), args[9].(*dto.TargetCombination), args[10].([]string), args[11].(*searchparams.VectorIndexParams))
 	})
 	return _c
 }
@@ -3020,7 +2868,7 @@ func (_c *MockShardLike_ObjectVectorSearch_Call) Return(_a0 []*storobj.Object, _
 	return _c
 }
 
-func (_c *MockShardLike_ObjectVectorSearch_Call) RunAndReturn(run func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string) ([]*storobj.Object, []float32, error)) *MockShardLike_ObjectVectorSearch_Call {
+func (_c *MockShardLike_ObjectVectorSearch_Call) RunAndReturn(run func(context.Context, []models.Vector, []string, float32, int, *filters.LocalFilter, []filters.Sort, *searchparams.GroupBy, additional.Properties, *dto.TargetCombination, []string, *searchparams.VectorIndexParams) ([]*storobj.Object, []float32, error)) *MockShardLike_ObjectVectorSearch_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -4013,53 +3861,6 @@ func (_c *MockShardLike_addJobToQueue_Call) RunAndReturn(run func(job)) *MockSha
 	return _c
 }
 
-// addTargetNodeOverride provides a mock function with given fields: ctx, targetNodeOverride
-func (_m *MockShardLike) addTargetNodeOverride(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error {
-	ret := _m.Called(ctx, targetNodeOverride)
-
-	if len(ret) == 0 {
-		panic("no return value specified for addTargetNodeOverride")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, additional.AsyncReplicationTargetNodeOverride) error); ok {
-		r0 = rf(ctx, targetNodeOverride)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockShardLike_addTargetNodeOverride_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'addTargetNodeOverride'
-type MockShardLike_addTargetNodeOverride_Call struct {
-	*mock.Call
-}
-
-// addTargetNodeOverride is a helper method to define mock.On call
-//   - ctx context.Context
-//   - targetNodeOverride additional.AsyncReplicationTargetNodeOverride
-func (_e *MockShardLike_Expecter) addTargetNodeOverride(ctx interface{}, targetNodeOverride interface{}) *MockShardLike_addTargetNodeOverride_Call {
-	return &MockShardLike_addTargetNodeOverride_Call{Call: _e.mock.On("addTargetNodeOverride", ctx, targetNodeOverride)}
-}
-
-func (_c *MockShardLike_addTargetNodeOverride_Call) Run(run func(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride)) *MockShardLike_addTargetNodeOverride_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(additional.AsyncReplicationTargetNodeOverride))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_addTargetNodeOverride_Call) Return(_a0 error) *MockShardLike_addTargetNodeOverride_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockShardLike_addTargetNodeOverride_Call) RunAndReturn(run func(context.Context, additional.AsyncReplicationTargetNodeOverride) error) *MockShardLike_addTargetNodeOverride_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // addToPropertyMapBucket provides a mock function with given fields: bucket, docID, key, tf, propLen
 func (_m *MockShardLike) addToPropertyMapBucket(bucket *lsmkv.Bucket, docID uint64, key []byte, tf float32, propLen float32) error {
 	ret := _m.Called(bucket, docID, key, tf, propLen)
@@ -4159,21 +3960,31 @@ func (_c *MockShardLike_addToPropertySetBucket_Call) RunAndReturn(run func(*lsmk
 }
 
 // batchDeleteObject provides a mock function with given fields: ctx, id, deletionTime
-func (_m *MockShardLike) batchDeleteObject(ctx context.Context, id strfmt.UUID, deletionTime time.Time) error {
+func (_m *MockShardLike) batchDeleteObject(ctx context.Context, id strfmt.UUID, deletionTime time.Time) (bool, error) {
 	ret := _m.Called(ctx, id, deletionTime)
 
 	if len(ret) == 0 {
 		panic("no return value specified for batchDeleteObject")
 	}
 
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, strfmt.UUID, time.Time) error); ok {
+	var r0 bool
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, strfmt.UUID, time.Time) (bool, error)); ok {
+		return rf(ctx, id, deletionTime)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, strfmt.UUID, time.Time) bool); ok {
 		r0 = rf(ctx, id, deletionTime)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(bool)
 	}
 
-	return r0
+	if rf, ok := ret.Get(1).(func(context.Context, strfmt.UUID, time.Time) error); ok {
+		r1 = rf(ctx, id, deletionTime)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
 }
 
 // MockShardLike_batchDeleteObject_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'batchDeleteObject'
@@ -4196,12 +4007,12 @@ func (_c *MockShardLike_batchDeleteObject_Call) Run(run func(ctx context.Context
 	return _c
 }
 
-func (_c *MockShardLike_batchDeleteObject_Call) Return(_a0 error) *MockShardLike_batchDeleteObject_Call {
-	_c.Call.Return(_a0)
+func (_c *MockShardLike_batchDeleteObject_Call) Return(_a0 bool, _a1 error) *MockShardLike_batchDeleteObject_Call {
+	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *MockShardLike_batchDeleteObject_Call) RunAndReturn(run func(context.Context, strfmt.UUID, time.Time) error) *MockShardLike_batchDeleteObject_Call {
+func (_c *MockShardLike_batchDeleteObject_Call) RunAndReturn(run func(context.Context, strfmt.UUID, time.Time) (bool, error)) *MockShardLike_batchDeleteObject_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -4255,17 +4066,17 @@ func (_c *MockShardLike_commitReplication_Call) RunAndReturn(run func(context.Co
 	return _c
 }
 
-// drop provides a mock function with given fields: keepFiles
-func (_m *MockShardLike) drop(keepFiles bool) error {
-	ret := _m.Called(keepFiles)
+// drop provides a mock function with no fields
+func (_m *MockShardLike) drop() error {
+	ret := _m.Called()
 
 	if len(ret) == 0 {
 		panic("no return value specified for drop")
 	}
 
 	var r0 error
-	if rf, ok := ret.Get(0).(func(bool) error); ok {
-		r0 = rf(keepFiles)
+	if rf, ok := ret.Get(0).(func() error); ok {
+		r0 = rf()
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -4279,14 +4090,13 @@ type MockShardLike_drop_Call struct {
 }
 
 // drop is a helper method to define mock.On call
-//   - keepFiles bool
-func (_e *MockShardLike_Expecter) drop(keepFiles interface{}) *MockShardLike_drop_Call {
-	return &MockShardLike_drop_Call{Call: _e.mock.On("drop", keepFiles)}
+func (_e *MockShardLike_Expecter) drop() *MockShardLike_drop_Call {
+	return &MockShardLike_drop_Call{Call: _e.mock.On("drop")}
 }
 
-func (_c *MockShardLike_drop_Call) Run(run func(keepFiles bool)) *MockShardLike_drop_Call {
+func (_c *MockShardLike_drop_Call) Run(run func()) *MockShardLike_drop_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(bool))
+		run()
 	})
 	return _c
 }
@@ -4296,66 +4106,7 @@ func (_c *MockShardLike_drop_Call) Return(_a0 error) *MockShardLike_drop_Call {
 	return _c
 }
 
-func (_c *MockShardLike_drop_Call) RunAndReturn(run func(bool) error) *MockShardLike_drop_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// filePutter provides a mock function with given fields: _a0, _a1
-func (_m *MockShardLike) filePutter(_a0 context.Context, _a1 string) (io.WriteCloser, error) {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for filePutter")
-	}
-
-	var r0 io.WriteCloser
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) (io.WriteCloser, error)); ok {
-		return rf(_a0, _a1)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, string) io.WriteCloser); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(io.WriteCloser)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, string) error); ok {
-		r1 = rf(_a0, _a1)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockShardLike_filePutter_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'filePutter'
-type MockShardLike_filePutter_Call struct {
-	*mock.Call
-}
-
-// filePutter is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 string
-func (_e *MockShardLike_Expecter) filePutter(_a0 interface{}, _a1 interface{}) *MockShardLike_filePutter_Call {
-	return &MockShardLike_filePutter_Call{Call: _e.mock.On("filePutter", _a0, _a1)}
-}
-
-func (_c *MockShardLike_filePutter_Call) Run(run func(_a0 context.Context, _a1 string)) *MockShardLike_filePutter_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_filePutter_Call) Return(_a0 io.WriteCloser, _a1 error) *MockShardLike_filePutter_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockShardLike_filePutter_Call) RunAndReturn(run func(context.Context, string) (io.WriteCloser, error)) *MockShardLike_filePutter_Call {
+func (_c *MockShardLike_drop_Call) RunAndReturn(run func() error) *MockShardLike_drop_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -4688,64 +4439,6 @@ func (_c *MockShardLike_migrationRecordStore_Call) RunAndReturn(run func() *Migr
 	return _c
 }
 
-// mutableMergeObjectLSM provides a mock function with given fields: ctx, merge, idBytes
-func (_m *MockShardLike) mutableMergeObjectLSM(ctx context.Context, merge objects.MergeDocument, idBytes []byte) (mutableMergeResult, error) {
-	ret := _m.Called(ctx, merge, idBytes)
-
-	if len(ret) == 0 {
-		panic("no return value specified for mutableMergeObjectLSM")
-	}
-
-	var r0 mutableMergeResult
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, objects.MergeDocument, []byte) (mutableMergeResult, error)); ok {
-		return rf(ctx, merge, idBytes)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, objects.MergeDocument, []byte) mutableMergeResult); ok {
-		r0 = rf(ctx, merge, idBytes)
-	} else {
-		r0 = ret.Get(0).(mutableMergeResult)
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, objects.MergeDocument, []byte) error); ok {
-		r1 = rf(ctx, merge, idBytes)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockShardLike_mutableMergeObjectLSM_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'mutableMergeObjectLSM'
-type MockShardLike_mutableMergeObjectLSM_Call struct {
-	*mock.Call
-}
-
-// mutableMergeObjectLSM is a helper method to define mock.On call
-//   - ctx context.Context
-//   - merge objects.MergeDocument
-//   - idBytes []byte
-func (_e *MockShardLike_Expecter) mutableMergeObjectLSM(ctx interface{}, merge interface{}, idBytes interface{}) *MockShardLike_mutableMergeObjectLSM_Call {
-	return &MockShardLike_mutableMergeObjectLSM_Call{Call: _e.mock.On("mutableMergeObjectLSM", ctx, merge, idBytes)}
-}
-
-func (_c *MockShardLike_mutableMergeObjectLSM_Call) Run(run func(ctx context.Context, merge objects.MergeDocument, idBytes []byte)) *MockShardLike_mutableMergeObjectLSM_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(objects.MergeDocument), args[2].([]byte))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_mutableMergeObjectLSM_Call) Return(_a0 mutableMergeResult, _a1 error) *MockShardLike_mutableMergeObjectLSM_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockShardLike_mutableMergeObjectLSM_Call) RunAndReturn(run func(context.Context, objects.MergeDocument, []byte) (mutableMergeResult, error)) *MockShardLike_mutableMergeObjectLSM_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // pathLSM provides a mock function with no fields
 func (_m *MockShardLike) pathLSM() string {
 	ret := _m.Called()
@@ -4902,99 +4595,6 @@ func (_c *MockShardLike_putObjectLSM_Call) Return(_a0 objectInsertStatus, _a1 er
 }
 
 func (_c *MockShardLike_putObjectLSM_Call) RunAndReturn(run func(context.Context, *storobj.Object, []byte) (objectInsertStatus, error)) *MockShardLike_putObjectLSM_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// removeAllTargetNodeOverrides provides a mock function with given fields: ctx
-func (_m *MockShardLike) removeAllTargetNodeOverrides(ctx context.Context) error {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for removeAllTargetNodeOverrides")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context) error); ok {
-		r0 = rf(ctx)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockShardLike_removeAllTargetNodeOverrides_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'removeAllTargetNodeOverrides'
-type MockShardLike_removeAllTargetNodeOverrides_Call struct {
-	*mock.Call
-}
-
-// removeAllTargetNodeOverrides is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *MockShardLike_Expecter) removeAllTargetNodeOverrides(ctx interface{}) *MockShardLike_removeAllTargetNodeOverrides_Call {
-	return &MockShardLike_removeAllTargetNodeOverrides_Call{Call: _e.mock.On("removeAllTargetNodeOverrides", ctx)}
-}
-
-func (_c *MockShardLike_removeAllTargetNodeOverrides_Call) Run(run func(ctx context.Context)) *MockShardLike_removeAllTargetNodeOverrides_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_removeAllTargetNodeOverrides_Call) Return(_a0 error) *MockShardLike_removeAllTargetNodeOverrides_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockShardLike_removeAllTargetNodeOverrides_Call) RunAndReturn(run func(context.Context) error) *MockShardLike_removeAllTargetNodeOverrides_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// removeTargetNodeOverride provides a mock function with given fields: ctx, targetNodeOverride
-func (_m *MockShardLike) removeTargetNodeOverride(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error {
-	ret := _m.Called(ctx, targetNodeOverride)
-
-	if len(ret) == 0 {
-		panic("no return value specified for removeTargetNodeOverride")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, additional.AsyncReplicationTargetNodeOverride) error); ok {
-		r0 = rf(ctx, targetNodeOverride)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockShardLike_removeTargetNodeOverride_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'removeTargetNodeOverride'
-type MockShardLike_removeTargetNodeOverride_Call struct {
-	*mock.Call
-}
-
-// removeTargetNodeOverride is a helper method to define mock.On call
-//   - ctx context.Context
-//   - targetNodeOverride additional.AsyncReplicationTargetNodeOverride
-func (_e *MockShardLike_Expecter) removeTargetNodeOverride(ctx interface{}, targetNodeOverride interface{}) *MockShardLike_removeTargetNodeOverride_Call {
-	return &MockShardLike_removeTargetNodeOverride_Call{Call: _e.mock.On("removeTargetNodeOverride", ctx, targetNodeOverride)}
-}
-
-func (_c *MockShardLike_removeTargetNodeOverride_Call) Run(run func(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride)) *MockShardLike_removeTargetNodeOverride_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(additional.AsyncReplicationTargetNodeOverride))
-	})
-	return _c
-}
-
-func (_c *MockShardLike_removeTargetNodeOverride_Call) Return(_a0 error) *MockShardLike_removeTargetNodeOverride_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockShardLike_removeTargetNodeOverride_Call) RunAndReturn(run func(context.Context, additional.AsyncReplicationTargetNodeOverride) error) *MockShardLike_removeTargetNodeOverride_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -5311,7 +4911,8 @@ func (_c *MockShardLike_updateVectorIndexesIgnoreDelete_Call) RunAndReturn(run f
 func NewMockShardLike(t interface {
 	mock.TestingT
 	Cleanup(func())
-}) *MockShardLike {
+},
+) *MockShardLike {
 	mock := &MockShardLike{}
 	mock.Mock.Test(t)
 

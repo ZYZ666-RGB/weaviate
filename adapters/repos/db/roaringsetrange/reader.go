@@ -58,30 +58,22 @@ func (r *CombinedReader) Read(ctx context.Context, value uint64, operator filter
 	var subresultsReadSum time.Duration
 	var mergingSum time.Duration
 
-	defer func() {
-		if !helpers.HasSlowQueryDetails(ctx) {
-			return
-		}
-		took := time.Since(before)
-		vals := map[string]any{
+	defer helpers.AnnotateSlowQueryLogSlowest(ctx, "build_allow_list_doc_bitmap_rangeable", before, func() map[string]any {
+		return map[string]any{
 			"readers":                         count,
 			"subresults_read_sum_took":        subresultsReadSum,
 			"subresults_read_sum_took_string": subresultsReadSum.String(),
 			"merging_sum_took":                mergingSum,
 			"merging_sum_took_string":         mergingSum.String(),
-			"took":                            took,
-			"took_string":                     took.String(),
 		}
-
-		helpers.AnnotateSlowQueryLogAppendReducible(ctx, "build_allow_list_doc_bitmap_rangeable", vals, helpers.ReduceToSlowest)
-	}()
+	})
 
 	switch count {
 	case 0:
 		return sroar.NewBitmap(), noopRelease, nil
 	case 1:
 		t := time.Now()
-		layer, release, err := r.readers[0].Read(ctx, value, operator)
+		layer, release, err := r.readRecovered(ctx, 0, value, operator)
 		subresultsReadSum = time.Since(t)
 
 		if err != nil {
@@ -126,7 +118,7 @@ func (r *CombinedReader) Read(ctx context.Context, value uint64, operator filter
 			i := i
 			eg.Go(func() error {
 				t := time.Now()
-				layer, release, err := r.readers[i].Read(gctx, value, operator)
+				layer, release, err := r.readRecovered(gctx, i, value, operator)
 				addReadTime(time.Since(t))
 				responseChans[i-1] <- &readerResponse{layer, release, err}
 				return err
@@ -135,7 +127,7 @@ func (r *CombinedReader) Read(ctx context.Context, value uint64, operator filter
 	}, r.logger)
 
 	t := time.Now()
-	layer, release, err := r.readers[0].Read(innerCtx, value, operator)
+	layer, release, err := r.readRecovered(innerCtx, 0, value, operator)
 	addReadTime(time.Since(t))
 
 	ec := errorcompounder.New()
@@ -162,6 +154,20 @@ func (r *CombinedReader) Read(ctx context.Context, value uint64, operator filter
 	}
 
 	return layer.Additions, release, nil
+}
+
+// readRecovered reads inner reader i, turning a panic into an error so Read
+// still receives and releases every reader's result.
+func (r *CombinedReader) readRecovered(ctx context.Context, i int, value uint64, operator filters.Operator,
+) (roaringset.BitmapLayer, func(), error) {
+	var layer roaringset.BitmapLayer
+	release := noopRelease
+	err := errors.RunRecovered(r.logger, func() (readErr error) {
+		layer, release, readErr = r.readers[i].Read(ctx, value, operator)
+		return readErr
+	})
+	// a segment's panic carries its file path, which the caller needs to find a corrupt file
+	return layer, release, errors.WithPanicLocalVars(err)
 }
 
 func (r *CombinedReader) Close() {

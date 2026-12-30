@@ -30,7 +30,7 @@ func TestNamespaces_CRUD_HappyPath(t *testing.T) {
 	t.Parallel()
 	name := uniqueNS()
 
-	helper.CreateNamespace(t, name, adminKey)
+	createNamespace(t, name)
 
 	t.Run("list contains created namespace", func(t *testing.T) {
 		got := helper.ListNamespaces(t, adminKey)
@@ -70,7 +70,7 @@ func TestNamespaces_CreateDuplicate_Conflict(t *testing.T) {
 	t.Parallel()
 	name := uniqueNS()
 
-	helper.CreateNamespace(t, name, adminKey)
+	createNamespace(t, name)
 	t.Cleanup(func() { helper.DeleteNamespace(t, name, adminKey) })
 
 	_, err := helper.Client(t).Namespaces.CreateNamespace(
@@ -125,7 +125,7 @@ func TestNamespaces_UpdateHomeNode(t *testing.T) {
 
 	created := helper.CreateNamespaceWithHomeNode(t, ns, nodeA, adminKey)
 	t.Cleanup(func() { helper.DeleteNamespace(t, ns, adminKey) })
-	require.Equal(t, nodeA, created.HomeNode)
+	require.Equal(t, []string{nodeA}, created.HomeNodes)
 
 	userKey := createNamespacedUser(t, "u1", ns, adminKey)
 	t.Cleanup(func() { helper.DeleteUser(t, ns+":u1", adminKey) })
@@ -133,51 +133,30 @@ func TestNamespaces_UpdateHomeNode(t *testing.T) {
 	helper.CreateClassAuth(t, &models.Class{Class: "ClassA"}, userKey)
 	t.Cleanup(func() { helper.DeleteClassAuth(t, ns+":ClassA", adminKey) })
 
-	updated := helper.UpdateNamespace(t, ns, nodeB, adminKey)
-	assert.Equal(t, nodeB, updated.HomeNode)
-	assert.Equal(t, nodeB, helper.GetNamespace(t, ns, adminKey).HomeNode)
-
-	t.Run("existing shard stays on original home_node", func(t *testing.T) {
-		// CreateClass / UpdateNamespace block on leader apply but the
-		// admin's follower can be briefly behind on /nodes; poll until
-		// the original shard is visible on nodeA.
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			home, other, ok := homeNodeShards(t, c, ns+":ClassA", nodeA, adminKey)
-			if !ok {
-				return
-			}
-			assert.Len(c, home, 1)
-			assert.Zero(c, other, "ClassA shard must not have moved off %s", nodeA)
-		}, 30*time.Second, 500*time.Millisecond, "ClassA shard never settled on %s", nodeA)
-	})
+	updated := helper.UpdateNamespace(t, ns, []string{nodeB}, adminKey)
+	assert.Equal(t, []string{nodeB}, updated.HomeNodes)
+	assert.Equal(t, []string{nodeB}, helper.GetNamespace(t, ns, adminKey).HomeNodes)
 
 	t.Run("new shard lands on updated home_node", func(t *testing.T) {
-		// GetNamespace routes through the leader and reports the new
-		// home_node immediately, so it can't tell us whether *this*
-		// node's controller has caught up — and that's the one placement
-		// reads from. Probe via class creation (the same code path) with
-		// fresh names per try, dropping any that land on the old node.
-		var probeName string
+		// The node that receives the create places the shard from its own copy of the
+		// namespace. Until that copy has the update, the leader refuses the create. Each
+		// attempt has a new name, because one that returns an error can still be stored.
+		var className string
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			probeName = fmt.Sprintf("ClassB_%d", time.Now().UnixNano())
-			if _, err := helper.CreateClassAuthWithReturn(t, &models.Class{Class: probeName}, userKey); !assert.NoError(c, err) {
-				return
-			}
-			home, other, ok := homeNodeShards(t, c, ns+":"+probeName, nodeB, adminKey)
-			if !ok {
-				return
-			}
-			if len(home) != 1 || other != 0 {
-				helper.DeleteClassAuth(t, ns+":"+probeName, adminKey)
-				assert.Failf(c, "wrong placement", "home=%d other=%d", len(home), other)
-				return
-			}
-		}, 30*time.Second, 500*time.Millisecond, "no class landed on %s after home_node update", nodeB)
-		t.Cleanup(func() {
-			if probeName != "" {
-				helper.DeleteClassAuth(t, ns+":"+probeName, adminKey)
-			}
-		})
+			className = fmt.Sprintf("ClassB_%d", time.Now().UnixNano())
+			_, err := helper.CreateClassAuthWithReturn(t, &models.Class{Class: className}, userKey)
+			assert.NoError(c, err)
+		}, 30*time.Second, 500*time.Millisecond, "no class was accepted after the home_node update to %s", nodeB)
+		t.Cleanup(func() { helper.DeleteClassAuth(t, ns+":"+className, adminKey) })
+
+		requireOneShardOnlyOn(t, ns+":"+className, nodeB)
+	})
+
+	t.Run("existing shard stays on original home_node", func(t *testing.T) {
+		// This runs after the subtest above, because a node that has the new class has
+		// already applied the home_nodes update. Checked earlier, a node that lags would
+		// still list ClassA's shard even if the update moved it.
+		requireOneShardOnlyOn(t, ns+":ClassA", nodeA)
 	})
 }
 
@@ -209,19 +188,18 @@ func TestNamespaces_CreateUserInMissingNamespace(t *testing.T) {
 	assert.NotContains(t, unproc.Payload.Error[0].Message, "namespace")
 }
 
-// TestNamespaces_UpdateHomeNode_Invalid rejects an unknown home_node with 422.
+// TestNamespaces_UpdateHomeNode_Invalid rejects an unknown home_nodes entry with 422.
 func TestNamespaces_UpdateHomeNode_Invalid(t *testing.T) {
 	t.Parallel()
 	name := uniqueNS()
 
-	helper.CreateNamespace(t, name, adminKey)
+	createNamespace(t, name)
 	t.Cleanup(func() { helper.DeleteNamespace(t, name, adminKey) })
 
-	homeNode := "not-a-real-node"
 	_, err := helper.Client(t).Namespaces.UpdateNamespace(
 		namespaces.NewUpdateNamespaceParams().
 			WithNamespaceID(name).
-			WithBody(&models.NamespaceUpdateRequest{HomeNode: &homeNode}),
+			WithBody(&models.NamespaceUpdateRequest{HomeNodes: []string{"not-a-real-node"}}),
 		helper.CreateAuth(adminKey),
 	)
 	require.Error(t, err)

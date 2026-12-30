@@ -43,6 +43,8 @@ import (
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/models"
 	entreplication "github.com/weaviate/weaviate/entities/replication"
+	"github.com/weaviate/weaviate/entities/shutdownreport"
+	"github.com/weaviate/weaviate/entities/shutdownreport/shutdownreporttest"
 	"github.com/weaviate/weaviate/entities/storobj"
 	"github.com/weaviate/weaviate/usecases/cluster"
 	configRuntime "github.com/weaviate/weaviate/usecases/config/runtime"
@@ -55,7 +57,7 @@ import (
 // uuidLow and uuidHigh are deterministic UUIDs with clear binary ordering:
 // uuidLow starts with 0x00 (lower half of UUID space),
 // uuidHigh starts with 0xF0 (upper half of UUID space).
-// This guarantees DigestObjectsInRange always returns them in the same order.
+// This guarantees a digest scan always returns them in the same order.
 const (
 	uuidLow  = strfmt.UUID("00000000-0000-0000-0000-000000000001")
 	uuidHigh = strfmt.UUID("f0000000-0000-0000-0000-000000000001")
@@ -78,23 +80,13 @@ func testObjWithTime(class string, id strfmt.UUID, updateTime int64) *storobj.Ob
 	}
 }
 
-// fixedDigestsClient is a test double whose DigestObjectsInRange always
-// returns a pre-configured slice of digests. It also mirrors that "remote"
-// state through CompareDigests by returning every source digest absent from
-// `digests` as missing (UpdateTime=0) and every source digest with a strictly
-// newer source UpdateTime as stale (UpdateTime=remote's value). This lets
-// pre-existing tests retain their "remote-knowledge" semantics under the new
-// CompareDigests protocol.
+// fixedDigestsClient is a test double for a remote that holds `digests`.
+// CompareDigests returns a source digest the remote lacks with UpdateTime 0,
+// and one the source holds newer with the remote's UpdateTime.
 type fixedDigestsClient struct {
 	FakeReplicationClient
 	digests          []routerTypes.RepairDigest
 	compareDigestErr error // if non-nil, CompareDigests returns this error instead of comparing
-}
-
-func (c *fixedDigestsClient) DigestObjectsInRange(
-	_ context.Context, _, _, _ string, _, _ strfmt.UUID, _ int,
-) ([]routerTypes.RepairDigest, error) {
-	return c.digests, nil
 }
 
 func (c *fixedDigestsClient) CompareDigests(
@@ -165,6 +157,7 @@ func withReplicationClient(t *testing.T, client replica.Client) func(*Index) {
 			"node1",
 			func() string { return models.ReplicationConfigDeletionStrategyNoAutomatedResolution },
 			client,
+			nil,
 			monitoring.GetMetrics(),
 			logger,
 		)
@@ -217,6 +210,7 @@ func withRemoteReplicaClient(t *testing.T, client replica.Client) func(*Index) {
 			"node1",
 			func() string { return models.ReplicationConfigDeletionStrategyNoAutomatedResolution },
 			client,
+			nil,
 			monitoring.GetMetrics(),
 			logger,
 		)
@@ -264,15 +258,14 @@ func flushShard(t *testing.T, ctx context.Context, shard ShardLike) {
 }
 
 func (s *Shard) propagateWithinRangeForTest(t *testing.T, ctx context.Context,
-	cfg AsyncReplicationConfig, addr, node string, initialLeaf, finalLeaf uint64,
-	limit int, overrides additional.AsyncReplicationTargetNodeOverrides,
-	asyncCheckpointCutoff int64,
+	cfg AsyncReplicationConfig, addr string, initialLeaf, finalLeaf uint64,
+	limit int, asyncCheckpointCutoff int64,
 ) (int, []objectToPropagate, error) {
 	t.Helper()
 	cursor := s.store.Bucket(helpers.ObjectsBucketLSM).CursorReplaceReusable()
 	defer cursor.Close()
 	scratch := newPropagationScratch(cfg.diffBatchSize)
-	return s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, addr, node, initialLeaf, finalLeaf, limit, overrides, asyncCheckpointCutoff)
+	return s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, addr, initialLeaf, finalLeaf, limit, asyncCheckpointCutoff)
 }
 
 // ─── objectsToPropagateWithinRange ───────────────────────────────────────────
@@ -280,7 +273,7 @@ func (s *Shard) propagateWithinRangeForTest(t *testing.T, ctx context.Context,
 // TestObjectsToPropagateWithinRange covers the scanning and filtering logic
 // inside objectsToPropagateWithinRange. Tests use well-known UUIDs so that
 // batch ordering is deterministic. Flushing is not required for visibility:
-// ObjectDigestsInRange uses a merged bucket cursor, which includes memtables.
+// the scan uses a merged bucket cursor, which includes memtables.
 func TestObjectsToPropagateWithinRange(t *testing.T) {
 	ctx := context.Background()
 	const class = "PropagateRangeTest"
@@ -291,7 +284,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 0, local)
@@ -300,7 +293,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 	})
 
 	// MemtableObjectsArePropagated verifies that objects still in the memtable
-	// (not yet flushed to disk) are visible to DigestObjectsInRange because the
+	// (not yet flushed to disk) are visible to the digest scan because the
 	// bucket cursor includes both memtable and on-disk segments.
 	t.Run("MemtableObjectsArePropagated", func(t *testing.T) {
 		sl, idx := testShard(t, ctx, class, withReplicationClient(t, &fixedDigestsClient{}))
@@ -311,7 +304,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 2, local, "memtable objects must be visible to the merged bucket cursor")
@@ -336,7 +329,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 2, local)
@@ -345,9 +338,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 	})
 
 	// LimitEnforcement verifies that the propagation limit caps the number of
-	// objects queued. The default FakeReplicationClient returns empty digests for
-	// DigestObjectsInRange (remote has nothing), so every local object appears
-	// missing and is queued for propagation.
+	// objects queued.
 	t.Run("LimitEnforcement", func(t *testing.T) {
 		const limit = 1
 		// fixedDigestsClient with no preconfigured digests → CompareDigests
@@ -362,7 +353,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		_, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, limit, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, limit, 0,
 		)
 		require.NoError(t, err)
 		assert.LessOrEqual(t, len(objs), limit,
@@ -391,7 +382,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 1, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 1, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 3, local, "all three in-sync objects must be scanned despite limit=1")
@@ -403,7 +394,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 
 	// PropagationDelayExcludesRecentObjects verifies that objects whose UpdateTime
 	// falls within [now - propagationDelay, now] are excluded from the propagation
-	// batch. This exercises the getHashBeatMaxUpdateTime filter in
+	// batch. This exercises the maxUpdateTime filter in
 	// objectsToPropagateWithinRange. Without the filter a regression (e.g.
 	// reversed comparison) would silently propagate objects before the delay
 	// elapses, breaking the propagation-delay contract.
@@ -427,7 +418,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		}
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 0, local,
@@ -459,7 +450,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		}
 
 		local, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.NoError(t, err)
 		assert.Equal(t, 1, local,
@@ -485,7 +476,7 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		cfg := fullRangeConfig(100)
 
 		_, objs, err := s.propagateWithinRangeForTest(
-			t, ctx, cfg, "http://fake", "node2", 0, 1, 100, nil, 0,
+			t, ctx, cfg, "http://fake", 0, 1, 100, 0,
 		)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "comparing digests with remote",
@@ -510,12 +501,12 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 		defer cursor.Close()
 		scratch := newPropagationScratch(cfg.diffBatchSize)
 
-		local1, objs1, err := s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, "http://fake", "node2", 0, 1, 100, nil, 0)
+		local1, objs1, err := s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, "http://fake", 0, 1, 100, 0)
 		require.NoError(t, err)
 		require.Len(t, objs1, 2)
 		want := []strfmt.UUID{objs1[0].uuid, objs1[1].uuid}
 
-		local2, objs2, err := s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, "http://fake", "node2", 0, 1, 100, nil, 0)
+		local2, objs2, err := s.objectsToPropagateWithinRange(ctx, cfg, cursor, scratch, "http://fake", 0, 1, 100, 0)
 		require.NoError(t, err)
 		require.Len(t, objs2, 2, "reused scratch must not leak the prior range's queued objects")
 		assert.Equal(t, local1, local2)
@@ -525,25 +516,6 @@ func TestObjectsToPropagateWithinRange(t *testing.T) {
 }
 
 // ─── Async Replication Lifecycle ─────────────────────────────────────────────
-
-// minAsyncReplicationConfig returns a valid AsyncReplicationConfig suitable
-// for unit tests that enable async replication.  All ticker durations are
-// non-zero (time.NewTicker panics on zero) but large enough that background
-// goroutines don't fire during the test lifetime.
-func minAsyncReplicationConfig() AsyncReplicationConfig {
-	return AsyncReplicationConfig{
-		hashtreeHeight:            1,
-		frequency:                 10 * time.Minute,
-		frequencyWhilePropagating: 10 * time.Minute,
-		diffBatchSize:             100,
-		propagationLimit:          100,
-		propagationConcurrency:    1,
-		propagationBatchSize:      10,
-		diffPerNodeTimeout:        5 * time.Second,
-		prePropagationTimeout:     5 * time.Second,
-		propagationTimeout:        5 * time.Second,
-	}
-}
 
 // awaitHashtreeInitialized polls hashtreeFullyInitialized until it is true or
 // the deadline fires.  Since writes no longer update the hashtree, the init
@@ -887,12 +859,6 @@ func TestRepairEndpointsDoNotForceLoadUnloadedShard(t *testing.T) {
 		_, err := idx.CompareDigests(ctx, lazyName, []routerTypes.RepairDigest{{ID: uuid.MustParse(string(uuidLow))}})
 		require.ErrorIs(t, err, errAsyncReplicationNotActive)
 		require.False(t, lazy.isLoaded(), "CompareDigests must not force-load an unloaded shard")
-	})
-
-	t.Run("DigestObjectsInRange", func(t *testing.T) {
-		_, err := idx.DigestObjectsInRange(ctx, lazyName, uuidLow, uuidHigh, 10)
-		require.ErrorIs(t, err, errAsyncReplicationNotActive)
-		require.False(t, lazy.isLoaded(), "DigestObjectsInRange must not force-load an unloaded shard")
 	})
 }
 
@@ -1716,17 +1682,17 @@ func asyncWriteJourneys(names ...string) []asyncWriteJourney {
 			},
 		},
 		{
-			name: "mutableMergeObjectLSM",
+			name: "mutableMergeObjectLSMThen",
 			write: func(s *Shard, id strfmt.UUID, updateTime int64) error {
 				idBytes, err := bytesFromUUID(id)
 				if err != nil {
 					return err
 				}
-				_, err = s.mutableMergeObjectLSM(context.Background(), objects.MergeDocument{
+				_, err = s.mutableMergeObjectLSMThen(context.Background(), objects.MergeDocument{
 					Class:      s.class.Class,
 					ID:         id,
 					UpdateTime: updateTime,
-				}, idBytes)
+				}, idBytes, func(mutableMergeResult) error { return nil })
 				return err
 			},
 		},
@@ -1761,7 +1727,7 @@ func TestMergeWritesNoDeadlockUnderAsyncReplicationFlapping(t *testing.T) {
 
 	ids := []strfmt.UUID{uuidLow, uuidMid, uuidHigh}
 
-	for _, tc := range asyncWriteJourneys("MergeObject", "mutableMergeObjectLSM") {
+	for _, tc := range asyncWriteJourneys("MergeObject", "mutableMergeObjectLSMThen") {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			sl, _ := testShard(t, ctx, "MergeDeadlock"+tc.name, withAsyncScheduler(t))
@@ -2036,7 +2002,7 @@ func TestHaltForTransferOffloadDoesNotPersistHashtree(t *testing.T) {
 	ctx := context.Background()
 	_, s := newSeededAsyncShard(t, ctx, "HaltOffloadNoHashtreeTest")
 
-	require.NoError(t, s.HaltForTransfer(ctx, true, 0))
+	require.NoError(t, s.HaltForTransfer(ctx, true))
 	require.Empty(t, htFilesInDir(t, s.pathHashTree()),
 		"offload halt must not persist a hashtree for a live shard")
 
@@ -2459,7 +2425,8 @@ func TestDumpHashTreeWithTimeoutSkipsLatePublication(t *testing.T) {
 
 	release := make(chan struct{})
 	start := time.Now()
-	s.dumpHashTreeWithTimeout(blockingSerializeHashTree{release: release}, 25*time.Millisecond)
+	published := s.dumpHashTreeWithTimeout(blockingSerializeHashTree{release: release}, 25*time.Millisecond)
+	require.False(t, published, "a timed-out dump must not report a snapshot")
 	require.Less(t, time.Since(start), 5*time.Second, "timed-out dump must not wait for the writer")
 	require.Empty(t, htFilesInDir(t, s.pathHashTree()))
 
@@ -2476,20 +2443,9 @@ func TestResumeMaintenanceCyclesReappliesSkippedEnable(t *testing.T) {
 	const class = "ResumeReappliesEnableTest"
 	_, s := newAsyncTestShard(t, ctx, class)
 
-	s.index.replicationConfigLock.Lock()
-	s.index.Config.AsyncReplicationConfig = minAsyncReplicationConfig()
-	s.index.replicationConfigLock.Unlock()
+	require.NoError(t, s.HaltForTransfer(ctx, false))
 
-	require.NoError(t, s.HaltForTransfer(ctx, false, 0))
-
-	override := additional.AsyncReplicationTargetNodeOverride{
-		CollectionID:   class,
-		ShardID:        s.name,
-		SourceNode:     "nodeA",
-		TargetNode:     "nodeB",
-		UpperTimeBound: time.Now().Add(time.Hour).UnixMilli(),
-	}
-	require.NoError(t, s.addTargetNodeOverride(ctx, override))
+	require.NoError(t, raiseFactorAndEnableAsync(ctx, s))
 
 	s.asyncReplicationRWMux.RLock()
 	installed := s.hashtree != nil
@@ -2502,6 +2458,52 @@ func TestResumeMaintenanceCyclesReappliesSkippedEnable(t *testing.T) {
 	installed = s.hashtree != nil
 	s.asyncReplicationRWMux.RUnlock()
 	require.True(t, installed, "the halt-skipped enable must be re-derived on resume")
+}
+
+// TestResumeMaintenanceCyclesLeavesDisabledAsyncOff: a resume must not start async replication on a shard it is off for.
+func TestResumeMaintenanceCyclesLeavesDisabledAsyncOff(t *testing.T) {
+	ctx := context.Background()
+	_, s := newAsyncTestShard(t, ctx, "ResumeLeavesDisabledOffTest")
+	setShardReplicas(t, s.index, "node1")
+	s.index.replicationConfigLock.Lock()
+	s.index.Config.ReplicationFactor = 1
+	s.index.Config.AsyncReplicationConfig = minAsyncReplicationConfig()
+	s.index.replicationConfigLock.Unlock()
+
+	require.NoError(t, s.HaltForTransfer(ctx, false))
+	require.NoError(t, s.resumeMaintenanceCycles(ctx))
+	require.False(t, asyncReplicationInstalled(s))
+}
+
+// TestResumeMaintenanceCyclesReapplyGate: the re-apply of a halt-skipped enable fires only once a resume completes.
+func TestResumeMaintenanceCyclesReapplyGate(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a failed resume defers the re-apply to the successful retry", func(t *testing.T) {
+		const class = "ResumeReapplyGateTest"
+		// testShard installs noop cycle callbacks whose Activate never fails, so install real ones.
+		sl, _ := testShard(t, ctx, class, withAsyncScheduler(t), func(i *Index) { i.initCycleCallbacks() })
+		s := concreteShard(t, sl)
+		t.Cleanup(func() { _ = sl.Shutdown(ctx) })
+
+		require.NoError(t, s.HaltForTransfer(ctx, false))
+		require.NoError(t, raiseFactorAndEnableAsync(ctx, s))
+		require.False(t, asyncReplicationInstalled(s), "the enable must be skipped while halted")
+
+		// Unregistering makes the resume's Activate fail with ErrorCallbackNotFound.
+		cc := s.cycleCallbacks
+		require.NoError(t, cc.vectorCombinedCallbacksCtrl.Unregister(ctx))
+		require.Error(t, s.resumeMaintenanceCycles(ctx))
+		require.Zero(t, s.haltForTransferCount.Load())
+		require.True(t, s.resumeIncomplete.Load())
+		require.False(t, asyncReplicationInstalled(s), "a failed resume must not re-apply the skipped enable")
+
+		reregisterVectorCallbacks(s)
+
+		require.NoError(t, s.resumeMaintenanceCycles(ctx))
+		require.False(t, s.resumeIncomplete.Load())
+		require.True(t, asyncReplicationInstalled(s), "the successful retry must re-apply the skipped enable")
+	})
 }
 
 // TestHaltedForTransferDoesNotBlockOnHeldMux: haltedForTransfer must report the true count promptly while the mux is held — neither parking on the backup prep nor misreading a concurrent holder as halted.
@@ -2707,16 +2709,36 @@ func TestRebuildHashtreeRetriesAfterFailure(t *testing.T) {
 
 // TestPerformShutdownPersistsHashtreeAfterStoreFlush: the full shutdown path still produces a snapshot.
 func TestPerformShutdownPersistsHashtreeAfterStoreFlush(t *testing.T) {
-	ctx := context.Background()
-	sl, s := newAsyncTestShard(t, ctx, "ShutdownPersistsAfterFlushTest")
-	for _, id := range []strfmt.UUID{uuidLow, uuidMid, uuidHigh} {
-		require.NoError(t, sl.PutObject(ctx, testObjWithTime("ShutdownPersistsAfterFlushTest", id, tsFarPast)))
+	tests := []struct {
+		name        string
+		failDump    bool
+		wantSkipped int64
+	}{
+		{name: "clean shutdown publishes the snapshot"},
+		{name: "a failed dump after the store flush is counted as skipped", failDump: true, wantSkipped: 1},
 	}
-	enableAndAwaitAsync(t, ctx, s)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sl, s := newAsyncTestShard(t, ctx, "ShutdownPersistsAfterFlushTest")
+			for _, id := range []strfmt.UUID{uuidLow, uuidMid, uuidHigh} {
+				require.NoError(t, sl.PutObject(ctx, testObjWithTime("ShutdownPersistsAfterFlushTest", id, tsFarPast)))
+			}
+			enableAndAwaitAsync(t, ctx, s)
+			if tt.failDump {
+				require.NoError(t, os.RemoveAll(s.pathHashTree()))
+				require.NoError(t, os.WriteFile(s.pathHashTree(), nil, 0o600)) // a file where the directory belongs
+			}
+			report := shutdownreport.New("node1")
 
-	require.NoError(t, sl.Shutdown(ctx))
-	require.Len(t, htFilesInDir(t, s.pathHashTree()), 1,
-		"a clean shutdown must publish the snapshot after the store flush")
+			require.NoError(t, sl.Shutdown(shutdownreport.With(ctx, report)))
+			if !tt.failDump {
+				require.Len(t, htFilesInDir(t, s.pathHashTree()), 1,
+					"a clean shutdown must publish the snapshot after the store flush")
+			}
+			require.Equal(t, tt.wantSkipped, shutdownreporttest.Summary(t, report)["hashtree_dumps_skipped"])
+		})
+	}
 }
 
 // TestPerformShutdownSkipsDumpWhenStoreShutdownFails: a snapshot must never outlive writes the store failed to flush.
@@ -2731,10 +2753,13 @@ func TestPerformShutdownSkipsDumpWhenStoreShutdownFails(t *testing.T) {
 	// the store is closed first to make its shutdown fail. The teardown itself
 	// runs to completion whatever the caller's context does
 	require.NoError(t, s.store.Shutdown(ctx))
+	report := shutdownreport.New("node1")
+	s.report.Store(report)
 	require.ErrorContains(t, s.performShutdown(ctx), "stop lsmkv store",
 		"the store flush itself must have failed for this test to be meaningful")
 	require.Empty(t, htFilesInDir(t, s.pathHashTree()),
 		"no snapshot may be published when the store flush did not complete")
+	require.Equal(t, int64(1), shutdownreporttest.Summary(t, report)["hashtree_dumps_skipped"])
 }
 
 // TestRebuildFromScratchSkipsShutShard: a shut shard's snapshot survives and no tree is installed.
@@ -2799,49 +2824,28 @@ func TestEnableAsyncReplicationShutObservedUnderLock(t *testing.T) {
 	t.Fatal("enable never reached the in-lock check across attempts")
 }
 
-// TestEnableAsyncReplicationSkipsDroppedShard: enable on a dropped shard is a no-op — no snapshot consumed, no tree, no registration, nothing resurrected.
+// TestEnableAsyncReplicationSkipsDroppedShard: enable on a dropped shard is a no-op — no tree, no registration, nothing resurrected.
 func TestEnableAsyncReplicationSkipsDroppedShard(t *testing.T) {
 	ctx := context.Background()
+	sl, _ := testShard(t, ctx, "EnableSkipsDroppedShard", withAsyncScheduler(t))
+	s := concreteShard(t, sl)
 
-	t.Run("keepFiles drop leaves planted snapshot", func(t *testing.T) {
-		sl, _ := testShard(t, ctx, "EnableSkipsDroppedShardKeep", withAsyncScheduler(t))
-		s := concreteShard(t, sl)
+	require.NoError(t, s.drop())
 
-		dir := s.pathHashTree()
-		require.NoError(t, os.MkdirAll(dir, os.ModePerm))
-		stray := filepath.Join(dir, "hashtree-00000000000000aa.ht")
-		require.NoError(t, os.WriteFile(stray, []byte("snapshot"), 0o600))
+	require.NoError(t, s.enableAsyncReplication(ctx, minAsyncReplicationConfig()))
+	s.asyncReplicationRWMux.RLock()
+	require.Nil(t, s.hashtree)
+	s.asyncReplicationRWMux.RUnlock()
+	_, err := os.Stat(s.path())
+	require.True(t, os.IsNotExist(err), "enable must not resurrect the dropped shard directory")
 
-		require.NoError(t, s.drop(true))
-
-		require.NoError(t, s.enableAsyncReplication(ctx, minAsyncReplicationConfig()))
-		s.asyncReplicationRWMux.RLock()
-		require.Nil(t, s.hashtree)
-		s.asyncReplicationRWMux.RUnlock()
-		require.Len(t, htFilesInDir(t, dir), 1, "skip must not consume the snapshot")
-
-		sched := s.index.asyncReplicationScheduler
-		require.Never(t, func() bool {
-			sched.mu.Lock()
-			defer sched.mu.Unlock()
-			_, registered := sched.entries[s]
-			return registered
-		}, 300*time.Millisecond, 25*time.Millisecond, "a dropped shard must never register with the scheduler")
-	})
-
-	t.Run("full drop resurrects nothing", func(t *testing.T) {
-		sl, _ := testShard(t, ctx, "EnableSkipsDroppedShardFull", withAsyncScheduler(t))
-		s := concreteShard(t, sl)
-
-		require.NoError(t, s.drop(false))
-
-		require.NoError(t, s.enableAsyncReplication(ctx, minAsyncReplicationConfig()))
-		s.asyncReplicationRWMux.RLock()
-		require.Nil(t, s.hashtree)
-		s.asyncReplicationRWMux.RUnlock()
-		_, err := os.Stat(s.path())
-		require.True(t, os.IsNotExist(err), "enable must not resurrect the dropped shard directory")
-	})
+	sched := s.index.asyncReplicationScheduler
+	require.Never(t, func() bool {
+		sched.mu.Lock()
+		defer sched.mu.Unlock()
+		_, registered := sched.entries[s]
+		return registered
+	}, 300*time.Millisecond, 25*time.Millisecond, "a dropped shard must never register with the scheduler")
 }
 
 // TestRebuildFromScratchSkipsDroppedShard: a rebuild racing a tenant delete must install nothing and resurrect nothing.
@@ -2851,7 +2855,7 @@ func TestRebuildFromScratchSkipsDroppedShard(t *testing.T) {
 	s := concreteShard(t, sl)
 	enableAndAwaitAsync(t, ctx, s)
 
-	require.NoError(t, s.drop(false))
+	require.NoError(t, s.drop())
 
 	require.NoError(t, s.rebuildAsyncReplicationFromScratch(ctx, true, minAsyncReplicationConfig()))
 	s.asyncReplicationRWMux.RLock()
@@ -2868,7 +2872,7 @@ func TestDisableAsyncReplicationSkipsDroppedShard(t *testing.T) {
 	s := concreteShard(t, sl)
 	enableAndAwaitAsync(t, ctx, s)
 
-	require.NoError(t, s.drop(false))
+	require.NoError(t, s.drop())
 
 	require.NoError(t, s.disableAsyncReplication(ctx))
 	_, err := os.Stat(s.path())
@@ -2916,13 +2920,32 @@ func TestMayStopSkipsCaptureOnDrainTimeout(t *testing.T) {
 	asyncReplicationWorkerDrainTimeout.Store(int64(50 * time.Millisecond))
 	t.Cleanup(func() { asyncReplicationWorkerDrainTimeout.Store(prev) })
 
-	ctx := context.Background()
-	_, s := newSeededAsyncShard(t, ctx, "MayStopDrainTimeoutTest")
+	tests := []struct {
+		name        string
+		seeded      bool
+		wantSkipped int64
+	}{
+		{name: "a dropped tree is a skipped dump", seeded: true, wantSkipped: 1},
+		{name: "no tree to drop counts nothing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			newShard := newAsyncTestShard
+			if tt.seeded {
+				newShard = newSeededAsyncShard
+			}
+			_, s := newShard(t, ctx, "MayStopDrainTimeoutTest")
+			report := shutdownreport.New("node1")
+			s.report.Store(report)
 
-	s.asyncRepWg.Add(1)
-	defer s.asyncRepWg.Done()
+			s.asyncRepWg.Add(1)
+			defer s.asyncRepWg.Done()
 
-	require.Nil(t, s.mayStopAsyncReplication(true), "timed-out drain must not capture")
+			require.Nil(t, s.mayStopAsyncReplication(true), "timed-out drain must not capture")
+			require.Equal(t, tt.wantSkipped, shutdownreporttest.Summary(t, report)["hashtree_dumps_skipped"])
+		})
+	}
 }
 
 // TestLazyWrappersDoNotLoad: async-rep wrappers on an unloaded shard must not trigger a load (a load attempt would nil-deref).
@@ -2938,10 +2961,9 @@ func TestLazyWrappersDoNotLoad(t *testing.T) {
 func TestResolveObjectConflictTimeBasedNoClobber(t *testing.T) {
 	ctx := context.Background()
 	const (
-		class      = "TimeBasedNoClobber"
-		targetNode = "node-B"
-		snapshot   = int64(100) // stale digest-time snapshot; always < remoteDel so the outer gate passes
-		remoteDel  = int64(150)
+		class     = "TimeBasedNoClobber"
+		snapshot  = int64(100) // stale digest-time snapshot; always < remoteDel so the outer gate passes
+		remoteDel = int64(150)
 	)
 	id := strfmt.UUID("00000000-0000-0000-0000-000000000abc")
 
@@ -2968,7 +2990,6 @@ func TestResolveObjectConflictTimeBasedNoClobber(t *testing.T) {
 				ctx,
 				routerTypes.RepairResponse{ID: id.String(), Deleted: true, UpdateTime: remoteDel},
 				models.ReplicationConfigDeletionStrategyTimeBasedResolution,
-				targetNode, nil,
 				map[strfmt.UUID]int64{id: snapshot},
 			)
 			require.NoError(t, err)
@@ -3036,66 +3057,10 @@ func TestDisableConcurrentReEnableConsistency(t *testing.T) {
 	}
 }
 
-// TestUpdateReplicationConfigKeepsAsyncReplicationWhileOverridesActive verifies a config-disable does not tear down async replication while the shard holds an active target-node override.
-func TestUpdateReplicationConfigKeepsAsyncReplicationWhileOverridesActive(t *testing.T) {
+// TestUpdateReplicationConfigDisables verifies that lowering the factor to 1 tears async replication down.
+func TestUpdateReplicationConfigDisables(t *testing.T) {
 	ctx := context.Background()
-	const class = "UpdateCfgKeepsOverride"
-
-	sl, _ := testShard(t, ctx, class, withAsyncSchedulerDispatchDisabled(t))
-	s := concreteShard(t, sl)
-	sched := s.index.asyncReplicationScheduler
-
-	s.index.replicationConfigLock.Lock()
-	s.index.Config.AsyncReplicationConfig = minAsyncReplicationConfig()
-	s.index.replicationConfigLock.Unlock()
-
-	override := additional.AsyncReplicationTargetNodeOverride{
-		CollectionID:   class,
-		ShardID:        s.name,
-		SourceNode:     "nodeA",
-		TargetNode:     "nodeB",
-		UpperTimeBound: time.Now().Add(time.Hour).UnixMilli(),
-	}
-	require.NoError(t, s.addTargetNodeOverride(ctx, override))
-	awaitHashtreeInitialized(t, s)
-
-	requireRegistered := func(want bool) {
-		t.Helper()
-		require.Eventually(t, func() bool {
-			sched.mu.Lock()
-			_, ok := sched.entries[s]
-			sched.mu.Unlock()
-			return ok == want
-		}, 10*time.Second, 10*time.Millisecond, "registered=%v not reached", want)
-	}
-	hashtreePresent := func() bool {
-		s.asyncReplicationRWMux.RLock()
-		defer s.asyncReplicationRWMux.RUnlock()
-		return s.hashtree != nil
-	}
-
-	requireRegistered(true)
-	require.True(t, hashtreePresent(), "hashtree must be present while override is active")
-
-	require.NoError(t, s.index.updateReplicationConfig(ctx,
-		&models.ReplicationConfig{Factor: 1}))
-
-	require.True(t, hashtreePresent(),
-		"hashtree must NOT be torn down by a config-disable while an override is active")
-	requireRegistered(true)
-	require.True(t, s.hasActiveAsyncReplicationTargetOverrides(),
-		"override must still be active after config-disable")
-
-	require.NoError(t, s.removeAllTargetNodeOverrides(ctx))
-	require.False(t, hashtreePresent(),
-		"hashtree must be torn down once the last override is gone and the class is disabled")
-	requireRegistered(false)
-}
-
-// TestUpdateReplicationConfigDisablesWhenNoActiveOverrides verifies the override guard does not break normal config-driven teardown when no override is held.
-func TestUpdateReplicationConfigDisablesWhenNoActiveOverrides(t *testing.T) {
-	ctx := context.Background()
-	const class = "UpdateCfgDisablesNoOverride"
+	const class = "UpdateCfgDisables"
 
 	sl, _ := testShard(t, ctx, class, withAsyncSchedulerDispatchDisabled(t))
 	s := concreteShard(t, sl)
@@ -3122,7 +3087,7 @@ func TestUpdateReplicationConfigDisablesWhenNoActiveOverrides(t *testing.T) {
 		_, ok := sched.entries[s]
 		sched.mu.Unlock()
 		return ht == nil && !ok
-	}, 10*time.Second, 10*time.Millisecond, "shard must be disabled and deregistered after config-disable with no override")
+	}, 10*time.Second, 10*time.Millisecond, "shard must be disabled and deregistered after config-disable")
 }
 
 // TestEnableAsyncReplicationInvalidHeightLeavesHashtreeNil: a failed tree allocation must not store a typed-nil interface that reads as "already running" forever.
@@ -3141,4 +3106,107 @@ func TestEnableAsyncReplicationInvalidHeightLeavesHashtreeNil(t *testing.T) {
 
 	enableAndAwaitAsync(t, ctx, s)
 	require.NoError(t, s.disableAsyncReplication(ctx))
+}
+
+// TestRunHashbeatCycleMaintenanceGate: a not-ready peer error proves the cycle reached the replicator; a nil error with the skip log proves the gate held.
+func TestRunHashbeatCycleMaintenanceGate(t *testing.T) {
+	ctx := context.Background()
+	const skipMsg = "skipping async replication in maintenance mode"
+
+	newGatedShard := func(t *testing.T, class string, maintenance *atomic.Bool, flag *configRuntime.DynamicValue[bool]) (*Shard, *test.Hook) {
+		logger, hook := test.NewNullLogger()
+		sl, idx := testShard(t, ctx, class, asyncSchedulerOption(t, ctx),
+			withRemoteReplicaClient(t, &notReadyHashTreeClient{}),
+			func(i *Index) {
+				i.logger = logger
+				i.Config.MaintenanceModeEnabled = maintenance.Load
+				i.globalreplicationConfig = &entreplication.GlobalConfig{AsyncReplicationInMaintenanceEnabled: flag}
+			},
+		)
+		s := concreteShard(t, sl)
+		idx.SetReplicationFSMReader(nil)
+		setShardReplicas(t, idx, "node1", "node2")
+		enableAndAwaitAsync(t, ctx, s)
+		return s, hook
+	}
+
+	hasSkipLog := func(hook *test.Hook) bool {
+		for _, e := range hook.AllEntries() {
+			if e.Message == skipMsg {
+				return true
+			}
+		}
+		return false
+	}
+
+	tests := []struct {
+		name        string
+		maintenance bool
+		flag        *configRuntime.DynamicValue[bool]
+		wantBlocked bool
+	}{
+		{name: "maintenance off, flag nil", maintenance: false, flag: nil, wantBlocked: false},
+		{name: "maintenance off, flag off", maintenance: false, flag: configRuntime.NewDynamicValue(false), wantBlocked: false},
+		{name: "maintenance off, flag on", maintenance: false, flag: configRuntime.NewDynamicValue(true), wantBlocked: false},
+		{name: "maintenance on, flag nil", maintenance: true, flag: nil, wantBlocked: true},
+		{name: "maintenance on, flag off", maintenance: true, flag: configRuntime.NewDynamicValue(false), wantBlocked: true},
+		{name: "maintenance on, flag on", maintenance: true, flag: configRuntime.NewDynamicValue(true), wantBlocked: false},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var maintenance atomic.Bool
+			maintenance.Store(tt.maintenance)
+			s, hook := newGatedShard(t, fmt.Sprintf("HashbeatMaintenanceGate%d", i), &maintenance, tt.flag)
+
+			propagated, err := s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+			require.False(t, propagated)
+			if tt.wantBlocked {
+				require.NoError(t, err)
+				require.True(t, hasSkipLog(hook))
+				return
+			}
+			require.ErrorIs(t, err, errAsyncReplicationNotActive)
+			require.False(t, hasSkipLog(hook))
+		})
+	}
+
+	t.Run("async replication off for the shard stops the cycle", func(t *testing.T) {
+		var maintenance atomic.Bool
+		s, hook := newGatedShard(t, "HashbeatMaintenanceGateDisabled", &maintenance, nil)
+		setShardReplicas(t, s.index, "node1")
+
+		propagated, err := s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+		require.NoError(t, err)
+		require.False(t, propagated)
+		require.False(t, hasSkipLog(hook))
+	})
+
+	t.Run("flag flip between cycles applies on the next cycle", func(t *testing.T) {
+		var maintenance atomic.Bool
+		maintenance.Store(true)
+		flag := configRuntime.NewDynamicValue(false)
+		s, hook := newGatedShard(t, "HashbeatMaintenanceGateFlip", &maintenance, flag)
+
+		_, err := s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+		require.NoError(t, err)
+		require.True(t, hasSkipLog(hook))
+
+		require.NoError(t, flag.SetValue(true))
+		hook.Reset()
+		_, err = s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+		require.ErrorIs(t, err, errAsyncReplicationNotActive)
+		require.False(t, hasSkipLog(hook))
+
+		flag.Reset()
+		hook.Reset()
+		_, err = s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+		require.NoError(t, err)
+		require.True(t, hasSkipLog(hook))
+
+		maintenance.Store(false)
+		hook.Reset()
+		_, err = s.runHashbeatCycle(ctx, minAsyncReplicationConfig())
+		require.ErrorIs(t, err, errAsyncReplicationNotActive)
+		require.False(t, hasSkipLog(hook))
+	})
 }

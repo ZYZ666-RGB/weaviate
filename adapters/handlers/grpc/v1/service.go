@@ -73,8 +73,14 @@ type Service struct {
 	batchObjectsSem    *semaphore.Weighted
 }
 
-func NewService(allowAnonymous bool, authComposer composer.TokenFunc, state *state.State) (*Service, batch.Drain) {
-	authenticator := auth.NewHandler(allowAnonymous, authComposer)
+type ServiceConfig struct {
+	AllowAnonymous bool
+	AuthComposer   composer.TokenFunc
+	Registerer     prometheus.Registerer
+}
+
+func NewService(state *state.State, conf ServiceConfig) (*Service, batch.Drain) {
+	authenticator := auth.NewHandler(conf.AllowAnonymous, conf.AuthComposer)
 	batchHandler := batch.NewHandler(
 		state.Authorizer,
 		state.BatchManager,
@@ -88,7 +94,7 @@ func NewService(allowAnonymous bool, authComposer composer.TokenFunc, state *sta
 		state.Authorizer,
 		batchHandler,
 		state.SchemaManager,
-		prometheus.DefaultRegisterer,
+		conf.Registerer,
 		state.ServerConfig.Config.BatchStream.Workers(),
 		state.Logger,
 		state.NamespaceQualifier,
@@ -96,7 +102,7 @@ func NewService(allowAnonymous bool, authComposer composer.TokenFunc, state *sta
 	)
 	return &Service{
 		traverser:            state.Traverser,
-		authComposer:         authComposer,
+		authComposer:         conf.AuthComposer,
 		allowAnonymousAccess: state.ServerConfig.Config.Authentication.AnonymousAccess.Enabled,
 		schemaManager:        state.SchemaManager,
 		batchManager:         state.BatchManager,
@@ -124,6 +130,9 @@ func (s *Service) Aggregate(ctx context.Context, req *pb.AggregateRequest) (*pb.
 	// Aggregations are not admitted themselves, but a cross-reference in the
 	// where filter runs a nested object search that is.
 	if grpcErr := admissionToGRPCError(errInner); grpcErr != nil {
+		return nil, grpcErr
+	}
+	if grpcErr := unprocessableToGRPCError(errInner); grpcErr != nil {
 		return nil, grpcErr
 	}
 
@@ -330,6 +339,9 @@ func (s *Service) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Search
 	if grpcErr := admissionToGRPCError(errInner); grpcErr != nil {
 		return nil, grpcErr
 	}
+	if grpcErr := unprocessableToGRPCError(errInner); grpcErr != nil {
+		return nil, grpcErr
+	}
 
 	return result, errInner
 }
@@ -342,6 +354,14 @@ func (s *Service) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Search
 func admissionToGRPCError(err error) error {
 	if errors.Is(err, queryadmission.ErrOverloaded) {
 		return status.Error(codes.ResourceExhausted, err.Error())
+	}
+	return nil
+}
+
+func unprocessableToGRPCError(err error) error {
+	var unprocessable enterrors.ErrUnprocessable
+	if errors.As(err, &unprocessable) {
+		return status.Error(codes.InvalidArgument, err.Error())
 	}
 	return nil
 }
@@ -435,6 +455,15 @@ func (s *Service) classGetterWithAuthzFunc(ctx context.Context, principal *model
 				return nil, err
 			}
 			class = s.schemaManager.ReadOnlyClass(name)
+			// Storage ignores the tenant of a collection without multi-tenancy
+			// and reads all of it, e.g. as a reference target. The check
+			// follows the class lookup so that a role without read_data on the
+			// tenant cannot learn whether the collection exists.
+			if tenant != "" && class != nil && !schemaEnt.MultiTenancyEnabled(class) {
+				if err := s.authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsData(name)...); err != nil {
+					return nil, err
+				}
+			}
 			authorizedCollections[classTenantName] = class
 		}
 		if class == nil {

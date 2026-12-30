@@ -51,22 +51,20 @@ func (m *Migrator) frozen(ctx context.Context, idx *Index, frozen []string, ec e
 			if !ok {
 				// shard already does not exist or inactive, so remove local files if exists
 				// this pass will happen if the shard was COLD for example
-				var removeErr error
 				if err := os.RemoveAll(fmt.Sprintf("%s/%s", idx.path(), name)); err != nil {
-					removeErr = fmt.Errorf("attempt to delete local fs for shard %s: %w", name, err)
-					ec.Add(removeErr)
+					ec.Add(fmt.Errorf("attempt to delete local fs for shard %s: %w", name, err))
 				}
 				lsmkv.GlobalBucketRegistry.RemoveByPrefixes(shardPathLSM(idx.path(), name))
-				return removeErr
+				return nil
 			}
 
-			if err := shard.drop(false); err != nil {
+			if err := shard.drop(); err != nil {
 				ec.Add(err)
 			}
 			return nil
-		})
+		}, name)
 	}
-	eg.Wait()
+	waitAndAddPanicsByName(eg, ec)
 }
 
 func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze []*schemaUC.UpdateTenantPayload, ec errorcompounder.ErrorCompounder) {
@@ -145,7 +143,7 @@ func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze 
 			}
 
 			if shard != nil {
-				if err := shard.HaltForTransfer(ctx, true, 0); err != nil {
+				if err := shard.HaltForTransfer(ctx, true); err != nil {
 					m.logger.WithFields(logrus.Fields{
 						"action": "halt_for_transfer",
 						"error":  err,

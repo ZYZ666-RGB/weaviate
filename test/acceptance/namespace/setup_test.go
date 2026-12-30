@@ -39,6 +39,19 @@ func uniqueNS() string {
 	return fmt.Sprintf("ns%d", nsCounter.Add(1))
 }
 
+// homeNodeCounter backs createNamespace.
+var homeNodeCounter atomic.Int64
+
+// createNamespace gives the namespace one home node, as production namespaces
+// have, taking the cluster's nodes in turn. Left to the cluster it would get
+// all three, and each of its single-tenant classes three shards.
+func createNamespace(t *testing.T, name string) {
+	t.Helper()
+	nodes := []string{docker.Weaviate0, docker.Weaviate1, docker.Weaviate2}
+	homeNode := nodes[homeNodeCounter.Add(1)%int64(len(nodes))]
+	helper.CreateNamespaceWithHomeNode(t, name, homeNode, adminKey)
+}
+
 // roleCounter backs uniqueRole.
 var roleCounter atomic.Int64
 
@@ -107,6 +120,7 @@ func TestMain(m *testing.M) {
 		WithRbacRoots(adminUser).
 		WithDbUsers().
 		WithNamespaces().
+		WithRef2VecCentroid().
 		WithWeaviateEnv("NAMESPACE_SUSPENDED_MESSAGE", suspendedMessage).
 		WithMCP().
 		WithOffloadS3("offloading", "us-west-1").
@@ -117,6 +131,10 @@ func TestMain(m *testing.M) {
 		// With this, the sweep releases a suspended namespace's shards within about
 		// a second of the suspend, so the suspend tests can wait for the release.
 		WithWeaviateEnv("SUSPEND_RECONCILE_INTERVAL", "1s").
+		// A node that boots missing a shard's directory recovers the shard from a
+		// peer, so TestNamespaces_SuspendKeepsSelfRecovery can suspend the shard's
+		// namespace while that recovery runs.
+		WithWeaviateEnv("SELF_RECOVERY_ENABLED", "true").
 		// backup-s3 + export share the MinIO sidecar; the "backups" bucket backs
 		// both. REPLICA_MOVEMENT_ENABLED ensures the Replicate handler reaches the
 		// auth check (it 501s before authz when movement is off), so the RBAC deny

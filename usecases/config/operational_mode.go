@@ -16,7 +16,6 @@ import (
 	"net/http"
 
 	"github.com/weaviate/weaviate/entities/models"
-	"github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
@@ -65,16 +64,6 @@ func IsHTTPRead(method string) bool {
 
 func IsHTTPWrite(method string) bool {
 	return !IsHTTPRead(method)
-}
-
-func IsGRPCRead(method string) bool {
-	return method == protocol.Weaviate_Search_FullMethodName ||
-		method == protocol.Weaviate_Aggregate_FullMethodName ||
-		method == protocol.Weaviate_TenantsGet_FullMethodName
-}
-
-func IsGRPCWrite(method string) bool {
-	return !IsGRPCRead(method)
 }
 
 func IsGPRCHealthCheck(method string) bool {

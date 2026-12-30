@@ -17,9 +17,16 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
+	lsmtesting "github.com/weaviate/weaviate/adapters/repos/db/lsmkv/testinghelpers"
+	"github.com/weaviate/weaviate/cluster/proto/api"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	esync "github.com/weaviate/weaviate/entities/sync"
 )
@@ -108,6 +115,69 @@ func TestIncomingProbeShardDataLoadedShard(t *testing.T) {
 	}
 }
 
+// liveObjectsOverUnreadableSegment leaves shard with live objects in the memtable
+// only, over their own flushed tombstones in a segment the exact count cannot
+// read. It returns the keys of the live objects.
+func liveObjectsOverUnreadableSegment(t *testing.T, f *addPropertyLazyFixture, name string, shard *LazyLoadShard, class string) [][]byte {
+	t.Helper()
+	ctx := testCtx()
+	_, _, err := shard.loadIfCold(ctx)
+	require.NoError(t, err)
+	deleted := map[string][]byte{}
+	for range 10 {
+		obj := coldTestObject(class)
+		require.NoError(t, shard.PutObject(ctx, obj))
+		key, err := uuid.MustParse(obj.ID().String()).MarshalBinary()
+		require.NoError(t, err)
+		value, err := shard.Store().Bucket(helpers.ObjectsBucketLSM).Get(key)
+		require.NoError(t, err)
+		deleted[string(key)] = value
+		require.NoError(t, shard.DeleteObject(ctx, obj.ID(), time.Now()))
+	}
+	require.NoError(t, shard.Store().FlushMemtables(ctx))
+	require.NoError(t, shard.Shutdown(ctx))
+	segments, err := filepath.Glob(filepath.Join(shardPathLSM(f.index.path(), name), helpers.ObjectsBucketLSM, "*.db"))
+	require.NoError(t, err)
+	require.Len(t, segments, 1)
+	lsmtesting.CorruptSegmentRootChildPointers(t, segments[0])
+
+	_, _, err = shard.loadIfCold(ctx)
+	require.NoError(t, err)
+	objects := shard.Store().Bucket(helpers.ObjectsBucketLSM)
+	var live [][]byte
+	for key, value := range deleted {
+		live = append(live, []byte(key))
+		require.NoError(t, objects.Put([]byte(key), value, lsmkv.WithSecondaryKey(0, make([]byte, 8))))
+	}
+	_, err = shard.ObjectCount(ctx)
+	require.Error(t, err, "the exact count meets the unreadable segment")
+	disk, err := shard.ObjectCountAsync(ctx)
+	require.NoError(t, err)
+	require.Zero(t, disk, "the disk holds only the tombstones")
+	return live
+}
+
+// When the exact count fails, a live memtable key still proves data. Without one
+// the probe fails: "empty" would let self-recovery create an empty replica.
+func TestIncomingProbeShardDataOverUnreadableSegment(t *testing.T) {
+	const class = "ProbeOverUnreadable"
+	f := newAddPropertyLazyFixture(t, class, singleShardState())
+	for name, shard := range f.coldShards(t) {
+		live := liveObjectsOverUnreadableSegment(t, f, name, shard, class)
+		hasData, hosted, err := f.index.IncomingProbeShardData(testCtx(), name)
+		require.NoError(t, err)
+		require.True(t, hasData)
+		require.True(t, hosted)
+
+		objects := shard.Store().Bucket(helpers.ObjectsBucketLSM)
+		for _, key := range live {
+			require.NoError(t, objects.Delete(key, lsmkv.WithSecondaryKey(0, make([]byte, 8))))
+		}
+		_, _, err = f.index.IncomingProbeShardData(testCtx(), name)
+		require.Error(t, err)
+	}
+}
+
 func TestIncomingProbeShardDataRecoveringShard(t *testing.T) {
 	idx := newRecoveringIndex(t)
 
@@ -127,6 +197,73 @@ func TestIncomingProbeShardDataAbsentShard(t *testing.T) {
 	require.ErrorContains(t, err, "shard is nil")
 	require.False(t, hasData)
 	require.False(t, hosted)
+}
+
+func TestIncomingProbeShardDataNamespaceNotActive(t *testing.T) {
+	cases := []struct {
+		name       string
+		prepare    func(t *testing.T, idx *Index)
+		wantData   bool
+		wantHosted bool
+		wantErr    string
+	}{
+		{
+			name: "loaded shard answers its object count",
+			prepare: func(t *testing.T, idx *Index) {
+				shard := NewMockShardLike(t)
+				shard.EXPECT().preventShutdown().Return(func() {}, nil)
+				shard.EXPECT().ObjectCount(mock.Anything).Return(3, nil)
+				idx.shards.Store("S", shard)
+			},
+			wantData:   true,
+			wantHosted: true,
+		},
+		{
+			name: "shard unloaded since the map read answers from its counter",
+			prepare: func(t *testing.T, idx *Index) {
+				idx.shards.Store("S", &stubLoadableShard{})
+				seedShardObjectCounter(t, idx.Config.RootPath, idx.Config.ClassName.String(), "S")
+			},
+			wantData:   true,
+			wantHosted: true,
+		},
+		{
+			name: "folder stat failing other than not-exist is an error",
+			prepare: func(t *testing.T, idx *Index) {
+				// A regular file at the index path fails the shard folder's stat with ENOTDIR.
+				require.NoError(t, os.WriteFile(idx.path(), nil, 0o644))
+			},
+			wantErr: "not a directory",
+		},
+		{
+			name: "torn counter is an error, not a hosted copy",
+			prepare: func(t *testing.T, idx *Index) {
+				dir := shardPath(idx.path(), "S")
+				require.NoError(t, os.MkdirAll(dir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "indexcount"), []byte{1, 2, 3}, 0o644))
+			},
+			wantErr: "read counter",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := newTestIndexForRecovery(t, &fakeSelfRecoveryOrch{})
+			idx.closingCtx = context.Background()
+			idx.shardCreateLocks = esync.NewKeyRWLocker()
+			idx.namespace = "alpha"
+			idx.namespacesExister = existerWithState(t, api.NamespaceStateSuspended)
+			tc.prepare(t, idx)
+
+			hasData, hosted, err := idx.IncomingProbeShardData(context.Background(), "S")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantData, hasData)
+			require.Equal(t, tc.wantHosted, hosted)
+		})
+	}
 }
 
 func TestIncomingProbeShardDataDeactivatedTenantOnDisk(t *testing.T) {
